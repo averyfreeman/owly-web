@@ -1,384 +1,547 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import type { ConfigSectionCategory, SchemaField } from '@/lib/config-schema'
+import type { TomlDocument } from '@/lib/toml-config'
 import { Icon } from '@iconify/vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
+import ConfigChipListControl from '@/components/config/ConfigChipListControl.vue'
+import ConfigFieldRow from '@/components/config/ConfigFieldRow.vue'
+import ConfigPathControl from '@/components/config/ConfigPathControl.vue'
+import ConfigSecretControl from '@/components/config/ConfigSecretControl.vue'
+import ConfigSegmentedControl from '@/components/config/ConfigSegmentedControl.vue'
+import ConfigSliderControl from '@/components/config/ConfigSliderControl.vue'
 import DiscardChangesDialog from '@/components/DiscardChangesDialog.vue'
+import { Switch } from '@/components/ui/switch'
+import {
+  MASKED_SECRET_SENTINEL,
+  RESTART_REQUIRED_SECTIONS,
+  SCHEMA_FIELDS,
+  SECTION_CATEGORIES,
+  sectionMeta,
+} from '@/lib/config-schema'
+import {
+  coerceFieldValue,
+  computeConfigDiff,
+  defaultValueForField,
+  deleteConfigValue,
+  formatDiffValue,
+  getConfigValue,
+  listPresentSections,
+  listUnknownKeysInSection,
+  parseTomlConfig,
+  serializeTomlConfig,
+  setConfigValue,
+} from '@/lib/toml-config'
 import { useAuthStore } from '@/stores/auth'
 
-import { SCHEMA_FIELDS, sectionMeta, type ConfigEntry, type ConfigSection, type SchemaField } from '@/lib/config-schema'
+interface ConfigSchemaApiResponse {
+  schema_version?: string
+  restart_required_sections?: string[]
+  restart_required_root_keys?: string[]
+  path_suggestions?: Record<string, string>
+}
+
+interface NavSectionItem {
+  id: string
+  label: string
+  icon: string
+  description: string
+  category: ConfigSectionCategory | 'Custom'
+  requiresRestart: boolean
+  dirtyCount: number
+  matchCount: number
+}
 
 const auth = useAuthStore()
 const discardDialog = ref<InstanceType<typeof DiscardChangesDialog>>()
+
 const loading = ref(true)
 const saving = ref(false)
 const error = ref<string | null>(null)
 const saveSuccess = ref(false)
-const restartRequired = ref(false)
-const rawConfig = ref('')
-const originalConfig = ref('')
-const searchQuery = ref('')
-const activeSection = ref('General')
-const editingValueCell = ref<string | null>(null)
-const editDraft = ref('')
+const savedRestartRequired = ref(false)
 const externalChangeDetected = ref(false)
+
+const originalToml = ref('')
+const originalDoc = ref<TomlDocument>({})
+const draftDoc = ref<TomlDocument>({})
+
+const editorMode = ref<'guided' | 'raw'>('guided')
+const rawTomlDraft = ref('')
+const rawTomlError = ref<string | null>(null)
+
+const searchQuery = ref('')
+const activeSection = ref('_root')
+const expandedAdvanced = ref<Record<string, boolean>>({})
+
+const liveRestartSections = ref<Set<string>>(new Set(RESTART_REQUIRED_SECTIONS))
+const liveRestartRootKeys = ref<Set<string>>(
+  new Set(['default_provider', 'api_key', 'api_url', 'default_temperature']),
+)
+const hostPathSuggestions = ref<Record<string, string>>({})
+
+// Modals
+const showReviewModal = ref(false)
+const showDangerConfirmModal = ref(false)
+const showAddKeyModal = ref(false)
+const customKeySection = ref('_root')
+const customKeyName = ref('')
+const customKeyType = ref<'string' | 'number' | 'boolean' | 'array'>('string')
+const customKeyValue = ref('')
+
 let syncInterval: ReturnType<typeof setInterval> | null = null
 
-
-
-const hasChanges = computed(() => rawConfig.value !== originalConfig.value)
-const memoryBackendOptions = SCHEMA_FIELDS.memory?.find(field => field.key === 'backend')?.options ?? []
-
-onBeforeRouteLeave(() => {
-  if (saving.value) return false
-  return !(hasChanges.value || editingValueCell.value)
-    || (discardDialog.value?.ask() ?? false)
-})
-
-function cellId(entry: ConfigEntry): string {
-  return `${entry.section}:${entry.lineIndex}`
-}
-
-function isApiLikeKey(key: string): boolean {
-  return key.toLowerCase().includes('api')
-}
-
-function isMaskedPlaceholder(value: string): boolean {
-  return value.includes('***') || value.includes('•••')
-}
-
-function displayValue(entry: ConfigEntry): string {
-  if (isApiLikeKey(entry.key)) {
-    return '••••••••'
-  }
-  return entry.value
-}
-
-function startValueEdit(entry: ConfigEntry) {
-  editingValueCell.value = cellId(entry)
-  editDraft.value = isMaskedPlaceholder(entry.value) ? '' : entry.value
-}
-
-function clearEditing() {
-  editingValueCell.value = null
-  editDraft.value = ''
-}
-
-function detectType(value: string): ConfigEntry['type'] {
-  if (value === 'true' || value === 'false') return 'boolean'
-  if (value.startsWith('[')) return 'array'
-  if (value.startsWith('{')) return 'object'
-  if (/^-?\d+(\.\d+)?$/.test(value)) return 'number'
-  return 'string'
-}
-
-function parseValue(raw: string): string {
-  const trimmed = raw.trim()
-  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
-    return trimmed.slice(1, -1)
-  }
-  if (trimmed.startsWith("'") && trimmed.endsWith("'")) {
-    return trimmed.slice(1, -1)
-  }
-  return trimmed
-}
-
-// ── Add Entry Modal ───────────────────────────────────────────────
-
-const showAddModal = ref(false)
-const newEntryKey = ref('')
-const newEntryValue = ref('')
-const newEntrySection = ref('General')
-const newEntrySectionValue = ref('')
-const sectionDropdownOpen = ref(false)
-
-const sectionSuggestions = computed(() => {
-  const q = newEntrySection.value.toLowerCase()
-  const allSections = sectionNames.value
-  if (!q) return allSections
-  return allSections.filter(n => n.toLowerCase().includes(q))
-})
-
-function selectSection(name: string) {
-  newEntrySection.value = name
-  sectionDropdownOpen.value = false
-}
-
-function onSectionBlur() {
-  // Delay close so click on option registers first
-  setTimeout(() => { sectionDropdownOpen.value = false }, 150)
-}
-
-// Schema suggestions for the currently selected section
-const sectionSchemaKey = computed(() => {
-  const s = newEntrySection.value
-  if (s === 'General') return '_root'
-  return s
-})
-
-const schemaFieldsForSection = computed<SchemaField[]>(() => {
-  return SCHEMA_FIELDS[sectionSchemaKey.value] ?? []
-})
-
-const selectedSchemaField = computed<SchemaField | null>(() => {
-  if (!newEntryKey.value.trim()) return null
-  return schemaFieldsForSection.value.find(f => f.key === newEntryKey.value.trim()) ?? null
-})
-
-function openAddModal() {
-  newEntryKey.value = ''
-  newEntryValue.value = ''
-  newEntrySectionValue.value = ''
-  newEntrySection.value = visibleSection.value?.name ?? 'General'
-  showAddModal.value = true
-}
-
-function selectSchemaField(field: SchemaField) {
-  newEntryKey.value = field.key
-  if (field.default) {
-    const raw = field.default.replace(/^"|"$/g, '')
-    newEntryValue.value = raw
-  } else if (field.example) {
-    const raw = field.example.replace(/^"|"$/g, '')
-    newEntryValue.value = raw
-  }
-}
-
-function addNewEntry() {
-  if (!newEntryKey.value.trim()) return
-
-  const sectionToUse = newEntrySection.value === 'New Section' ? newEntrySectionValue.value : newEntrySection.value
-  if (!sectionToUse) return
-
-  const lines = rawConfig.value.split('\n')
-  const targetHeader = `[${sectionToUse}]`
-  
-  let insertionIndex = -1
-  if (sectionToUse === 'General') {
-    insertionIndex = lines.findIndex(l => l.trim() !== '' && !l.trim().startsWith('#') && !l.trim().startsWith('['))
-    if (insertionIndex === -1) insertionIndex = lines.length
-  } else {
-    const headerIndex = lines.findIndex(l => l.trim() === targetHeader)
-    if (headerIndex !== -1) {
-      insertionIndex = lines.findIndex((l, i) => i > headerIndex && l.trim().startsWith('['))
-      if (insertionIndex === -1) insertionIndex = lines.length
-    } else {
-      lines.push('', targetHeader)
-      insertionIndex = lines.length
-    }
-  }
-
-  const formattedValue = detectType(newEntryValue.value) === 'string' && !newEntryValue.value.startsWith('"')
-    ? `"${newEntryValue.value}"`
-    : newEntryValue.value
-
-  lines.splice(insertionIndex, 0, `${newEntryKey.value} = ${formattedValue}`)
-  rawConfig.value = lines.join('\n')
-  showAddModal.value = false
-}
-
-const sections = computed<ConfigSection[]>(() => {
-  const lines = rawConfig.value.split('\n')
-  const sectionsMap: Record<string, ConfigEntry[]> = { '_root': [] }
-  let currentSection = '_root'
-
-  lines.forEach((line, index) => {
-    const trimmed = line.trim()
-    
-    // Section header
-    const sectionMatch = trimmed.match(/^\[([^\]]+)\]$/)
-    if (sectionMatch && sectionMatch[1]) {
-      currentSection = sectionMatch[1]
-      if (!sectionsMap[currentSection]) {
-        sectionsMap[currentSection] = []
-      }
-      return
-    }
-
-    // Skip comments and empty lines
-    if (trimmed.startsWith('#') || trimmed === '') return
-
-    // Key-value pair
-    const kvMatch = trimmed.match(/^([^=]+)=(.*)$/)
-    if (kvMatch && kvMatch[1] && kvMatch[2] !== undefined) {
-      const key = kvMatch[1].trim()
-      const rawValue = kvMatch[2].trim()
-      const value = parseValue(rawValue)
-      
-      if (!sectionsMap[currentSection]) {
-        sectionsMap[currentSection] = []
-      }
-      
-      const entries = sectionsMap[currentSection]
-      if (entries) {
-        entries.push({
-          key,
-          value,
-          type: detectType(rawValue),
-          section: currentSection,
-          rawLine: line,
-          lineIndex: index,
-        })
-      }
-    }
-  })
-
-  const result: ConfigSection[] = []
-  
-  for (const [name, entries] of Object.entries(sectionsMap)) {
-    if (entries.length === 0) continue
-    const meta = sectionMeta[name] || { icon: 'hugeicons:folder-01', description: 'Configuration section' }
-    result.push({
-      name: name === '_root' ? 'General' : name,
-      icon: meta.icon,
-      description: meta.description,
-      entries,
-    })
-  }
-
-  return result
-})
-
-const sectionNames = computed(() => sections.value.map(section => section.name))
-
-const matchingSections = computed(() => {
-  const query = searchQuery.value.trim().toLowerCase()
-  if (!query) return sections.value
-
-  return sections.value.flatMap((section) => {
-    if (section.name.toLowerCase().includes(query)) return [section]
-    const entries = section.entries.filter(entry => entry.key.toLowerCase().includes(query))
-    return entries.length ? [{ ...section, entries }] : []
-  })
-})
-
-const visibleSection = computed(() =>
-  matchingSections.value.find(section => section.name === activeSection.value)
-  ?? matchingSections.value[0],
+const diff = computed(() =>
+  computeConfigDiff(
+    originalDoc.value,
+    draftDoc.value,
+    liveRestartSections.value,
+    liveRestartRootKeys.value,
+  ),
 )
 
-const filteredSections = computed(() => visibleSection.value ? [visibleSection.value] : [])
-
-function updateEntry(entry: ConfigEntry, newValue: string) {
-  const lines = rawConfig.value.split('\n')
-  
-  // Format value based on type
-  let formattedValue = newValue
-  if (entry.type === 'string' && !newValue.startsWith('"') && !newValue.startsWith('[') && !newValue.startsWith('{')) {
-    formattedValue = `"${newValue}"`
+const hasChanges = computed(() => {
+  if (editorMode.value === 'raw') {
+    return rawTomlDraft.value !== originalToml.value && (rawTomlError.value !== null || diff.value.modifiedFields.length > 0)
   }
-  
-  // Replace the line
-  const newLine = `${entry.key} = ${formattedValue}`
-  lines[entry.lineIndex] = newLine
-  rawConfig.value = lines.join('\n')
+  return diff.value.modifiedFields.length > 0
+})
 
-  clearEditing()
+const normalizedQuery = computed(() => searchQuery.value.trim().toLowerCase())
+
+function fieldMatchesQuery(field: SchemaField, sectionId: string, query: string): boolean {
+  if (!query)
+    return true
+  const meta = sectionMeta[sectionId]
+  return (
+    field.label.toLowerCase().includes(query)
+    || field.key.toLowerCase().includes(query)
+    || field.description.toLowerCase().includes(query)
+    || field.example.toLowerCase().includes(query)
+    || sectionId.toLowerCase().includes(query)
+    || (meta?.label.toLowerCase().includes(query) ?? false)
+  )
 }
 
-function toggleBoolean(entry: ConfigEntry) {
-  const newValue = entry.value === 'true' ? 'false' : 'true'
-  const lines = rawConfig.value.split('\n')
-  lines[entry.lineIndex] = `${entry.key} = ${newValue}`
-  rawConfig.value = lines.join('\n')
-}
+const allSectionIds = computed(() => {
+  const known = Object.keys(SCHEMA_FIELDS)
+  const present = listPresentSections(draftDoc.value)
+  const merged = new Set<string>(known)
+  for (const id of present) {
+    merged.add(id)
+  }
+  return [...merged]
+})
 
-function getTypeIcon(type: ConfigEntry['type']): string {
-  switch (type) {
-    case 'string': return 'hugeicons:text'
-    case 'number': return 'hugeicons:hashtag'
-    case 'boolean': return 'hugeicons:toggle-off'
-    case 'array': return 'hugeicons:list-view'
-    case 'object': return 'hugeicons:code'
-    default: return 'hugeicons:question'
+const dirtyCountBySection = computed(() => {
+  const counts = new Map<string, number>()
+  for (const item of diff.value.modifiedFields) {
+    counts.set(item.section, (counts.get(item.section) ?? 0) + 1)
+  }
+  return counts
+})
+
+const groupedNavSections = computed(() => {
+  const query = normalizedQuery.value
+  const groups: Array<{ category: string, items: NavSectionItem[] }> = []
+  const byCategory = new Map<string, NavSectionItem[]>()
+
+  for (const id of allSectionIds.value) {
+    const meta = sectionMeta[id]
+    const fields = SCHEMA_FIELDS[id] ?? []
+    const unknownKeys = listUnknownKeysInSection(draftDoc.value, id)
+
+    let matchCount = fields.length + unknownKeys.length
+    if (query) {
+      const sectionHit = id.toLowerCase().includes(query)
+        || (meta?.label.toLowerCase().includes(query) ?? false)
+        || (meta?.description.toLowerCase().includes(query) ?? false)
+      const matchingFields = fields.filter(f => fieldMatchesQuery(f, id, query)).length
+      const matchingUnknown = unknownKeys.filter(u => u.key.toLowerCase().includes(query)).length
+      matchCount = sectionHit ? fields.length + unknownKeys.length : matchingFields + matchingUnknown
+      if (matchCount === 0)
+        continue
+    }
+
+    const category = meta?.category ?? 'Custom'
+    const item: NavSectionItem = {
+      id,
+      label: meta?.label ?? id,
+      icon: meta?.icon ?? 'hugeicons:settings-01',
+      description: meta?.description ?? 'Custom TOML configuration table',
+      category,
+      requiresRestart: meta?.requiresRestart ?? liveRestartSections.value.has(id.split('.')[0] ?? id),
+      dirtyCount: dirtyCountBySection.value.get(id) ?? 0,
+      matchCount,
+    }
+    const list = byCategory.get(category) ?? []
+    list.push(item)
+    byCategory.set(category, list)
+  }
+
+  for (const category of [...SECTION_CATEGORIES, 'Custom']) {
+    const items = byCategory.get(category)
+    if (items && items.length > 0)
+      groups.push({ category, items })
+  }
+
+  return groups
+})
+
+watch(groupedNavSections, (groups) => {
+  const visibleIds = new Set(groups.flatMap(g => g.items.map(i => i.id)))
+  if (visibleIds.size > 0 && !visibleIds.has(activeSection.value)) {
+    activeSection.value = groups[0]?.items[0]?.id ?? '_root'
+  }
+})
+
+const activeSectionMeta = computed(() => {
+  const meta = sectionMeta[activeSection.value]
+  return {
+    id: activeSection.value,
+    label: meta?.label ?? activeSection.value,
+    icon: meta?.icon ?? 'hugeicons:settings-01',
+    description: meta?.description ?? 'Custom TOML configuration table',
+    requiresRestart: meta?.requiresRestart ?? liveRestartSections.value.has(activeSection.value.split('.')[0] ?? activeSection.value),
+  }
+})
+
+const activeSectionFields = computed(() => {
+  const fields = SCHEMA_FIELDS[activeSection.value] ?? []
+  const query = normalizedQuery.value
+  if (!query)
+    return fields
+  const meta = sectionMeta[activeSection.value]
+  const sectionHit = activeSection.value.toLowerCase().includes(query)
+    || (meta?.label.toLowerCase().includes(query) ?? false)
+    || (meta?.description.toLowerCase().includes(query) ?? false)
+  if (sectionHit)
+    return fields
+  return fields.filter(field => fieldMatchesQuery(field, activeSection.value, query))
+})
+
+const primaryFields = computed(() =>
+  activeSectionFields.value.filter(field => field.riskTier !== 'advanced'),
+)
+
+const advancedFields = computed(() =>
+  activeSectionFields.value.filter(field => field.riskTier === 'advanced'),
+)
+
+const isAdvancedExpanded = computed(() => {
+  if (normalizedQuery.value.length > 0)
+    return true
+  if (expandedAdvanced.value[activeSection.value])
+    return true
+  return advancedFields.value.some(field =>
+    diff.value.dirtyFieldKeys.has(`${activeSection.value}.${field.key}`),
+  )
+})
+
+const activeUnknownKeys = computed(() => {
+  const items = listUnknownKeysInSection(draftDoc.value, activeSection.value)
+  const query = normalizedQuery.value
+  if (!query)
+    return items
+  return items.filter(item => item.key.toLowerCase().includes(query))
+})
+
+function toggleAdvanced() {
+  expandedAdvanced.value = {
+    ...expandedAdvanced.value,
+    [activeSection.value]: !isAdvancedExpanded.value,
   }
 }
 
-function getTypeColor(type: ConfigEntry['type']): string {
-  switch (type) {
-    case 'string': return 'text-sky-500'
-    case 'number': return 'text-violet-500'
-    case 'boolean': return 'text-emerald-500'
-    case 'array': return 'text-amber-500'
-    case 'object': return 'text-rose-500'
-    default: return 'text-muted-foreground'
+function isFieldDirty(section: string, key: string): boolean {
+  return diff.value.dirtyFieldKeys.has(`${section}.${key}`)
+}
+
+function readFieldValue(field: SchemaField): unknown {
+  const current = getConfigValue(draftDoc.value, activeSection.value, field.key)
+  if (current !== undefined)
+    return current
+  return defaultValueForField(field)
+}
+
+function readBooleanValue(field: SchemaField): boolean {
+  const value = readFieldValue(field)
+  return typeof value === 'boolean' ? value : String(value) === 'true'
+}
+
+function readNumberValue(field: SchemaField): number {
+  const value = readFieldValue(field)
+  if (typeof value === 'number' && Number.isFinite(value))
+    return value
+  const parsed = Number(value)
+  if (Number.isFinite(parsed))
+    return parsed
+  return field.min ?? 0
+}
+
+function readStringValue(field: SchemaField): string {
+  const value = readFieldValue(field)
+  if (value === undefined || value === null)
+    return ''
+  return String(value)
+}
+
+function readArrayValue(field: SchemaField): string[] {
+  const value = readFieldValue(field)
+  if (Array.isArray(value))
+    return value.map(String)
+  return []
+}
+
+function hasExistingSecret(field: SchemaField): boolean {
+  const orig = getConfigValue(originalDoc.value, activeSection.value, field.key)
+  return typeof orig === 'string' && orig.length > 0
+}
+
+function updateField(field: SchemaField, rawValue: unknown) {
+  const coerced = coerceFieldValue(field, rawValue)
+  draftDoc.value = setConfigValue(draftDoc.value, activeSection.value, field.key, coerced)
+}
+
+function clearSecretField(field: SchemaField) {
+  draftDoc.value = deleteConfigValue(draftDoc.value, activeSection.value, field.key)
+}
+
+function resetFieldToDefault(field: SchemaField) {
+  const fallback = defaultValueForField(field)
+  if (fallback === undefined)
+    draftDoc.value = deleteConfigValue(draftDoc.value, activeSection.value, field.key)
+  else
+    draftDoc.value = setConfigValue(draftDoc.value, activeSection.value, field.key, fallback)
+}
+
+function updateUnknownKey(key: string, rawText: string) {
+  const trimmed = rawText.trim()
+  let parsedValue: unknown = rawText
+  if (trimmed === 'true')
+    parsedValue = true
+  else if (trimmed === 'false')
+    parsedValue = false
+  else if (/^-?\d+(?:\.\d+)?$/.test(trimmed))
+    parsedValue = Number(trimmed)
+  draftDoc.value = setConfigValue(draftDoc.value, activeSection.value, key, parsedValue)
+}
+
+function removeUnknownKey(key: string) {
+  draftDoc.value = deleteConfigValue(draftDoc.value, activeSection.value, key)
+}
+
+function switchToRawMode() {
+  rawTomlDraft.value = serializeTomlConfig(draftDoc.value)
+  rawTomlError.value = null
+  editorMode.value = 'raw'
+}
+
+function onRawTomlInput(event: Event) {
+  const target = event.target as HTMLTextAreaElement
+  rawTomlDraft.value = target.value
+  const parsed = parseTomlConfig(rawTomlDraft.value)
+  if (parsed.ok) {
+    rawTomlError.value = null
+    draftDoc.value = parsed.doc
   }
+  else {
+    rawTomlError.value = parsed.error
+  }
+}
+
+function switchToGuidedMode() {
+  const parsed = parseTomlConfig(rawTomlDraft.value)
+  if (!parsed.ok) {
+    rawTomlError.value = parsed.error
+    return
+  }
+  rawTomlError.value = null
+  draftDoc.value = parsed.doc
+  editorMode.value = 'guided'
+}
+
+function openAddKeyModal() {
+  customKeySection.value = activeSection.value
+  customKeyName.value = ''
+  customKeyType.value = 'string'
+  customKeyValue.value = ''
+  showAddKeyModal.value = true
+}
+
+function submitCustomKey() {
+  const key = customKeyName.value.trim()
+  const section = customKeySection.value.trim() || '_root'
+  if (!key)
+    return
+
+  let value: unknown = customKeyValue.value
+  if (customKeyType.value === 'boolean')
+    value = customKeyValue.value.trim().toLowerCase() === 'true'
+  else if (customKeyType.value === 'number')
+    value = Number(customKeyValue.value.trim()) || 0
+  else if (customKeyType.value === 'array')
+    value = customKeyValue.value.split(',').map(v => v.trim()).filter(Boolean)
+
+  draftDoc.value = setConfigValue(draftDoc.value, section, key, value)
+  if (editorMode.value === 'raw')
+    rawTomlDraft.value = serializeTomlConfig(draftDoc.value)
+  activeSection.value = section
+  showAddKeyModal.value = false
 }
 
 async function fetchConfig(silent = false) {
-  if (!silent) loading.value = true
-  error.value = null
+  if (!silent)
+    loading.value = true
+  if (!silent)
+    error.value = null
+
   try {
-    const response = await auth.fetchWithAuth<{ format: string; content: string }>('/api/config')
+    const response = await auth.fetchWithAuth<{ format: string, content: string }>('/api/config')
+    const parsed = parseTomlConfig(response.content)
+    if (!parsed.ok) {
+      if (!silent)
+        error.value = `Daemon returned unparseable TOML: ${parsed.error}`
+      return
+    }
+
     if (silent) {
-      // Live sync: only update if we have no unsaved changes and file changed externally
-      if (!hasChanges.value && response.content !== originalConfig.value) {
-        rawConfig.value = response.content
-        originalConfig.value = response.content
+      if (!hasChanges.value && response.content !== originalToml.value) {
+        originalToml.value = response.content
+        originalDoc.value = parsed.doc
+        draftDoc.value = structuredClone(parsed.doc)
+        if (editorMode.value === 'raw')
+          rawTomlDraft.value = response.content
         externalChangeDetected.value = true
-        setTimeout(() => { externalChangeDetected.value = false }, 3000)
-      } else if (hasChanges.value && response.content !== originalConfig.value) {
-        // File changed externally while user has unsaved edits — flag it but don't overwrite
+        setTimeout(() => {
+          externalChangeDetected.value = false
+        }, 4000)
+      }
+      else if (hasChanges.value && response.content !== originalToml.value) {
         externalChangeDetected.value = true
       }
-    } else {
-      rawConfig.value = response.content
-      originalConfig.value = response.content
     }
-  } catch (err: any) {
-    if (!silent) error.value = err.message || 'Failed to load configuration'
-  } finally {
-    if (!silent) loading.value = false
+    else {
+      originalToml.value = response.content
+      originalDoc.value = parsed.doc
+      draftDoc.value = structuredClone(parsed.doc)
+      rawTomlDraft.value = response.content
+      rawTomlError.value = null
+    }
+  }
+  catch (err) {
+    if (!silent)
+      error.value = err instanceof Error ? err.message : 'Failed to load configuration'
+  }
+  finally {
+    if (!silent)
+      loading.value = false
   }
 }
 
-function reloadFromFile() {
-  externalChangeDetected.value = false
-  fetchConfig(false)
+async function fetchLiveSchemaMetadata() {
+  try {
+    const schema = await auth.fetchWithAuth<ConfigSchemaApiResponse>('/api/config/schema')
+    if (Array.isArray(schema.restart_required_sections) && schema.restart_required_sections.length > 0)
+      liveRestartSections.value = new Set(schema.restart_required_sections)
+    if (Array.isArray(schema.restart_required_root_keys) && schema.restart_required_root_keys.length > 0)
+      liveRestartRootKeys.value = new Set(schema.restart_required_root_keys)
+    if (schema.path_suggestions && typeof schema.path_suggestions === 'object')
+      hostPathSuggestions.value = schema.path_suggestions
+  }
+  catch {
+    // Gracefully fall back to bundled schema metadata on older daemons.
+  }
 }
 
-async function saveConfig() {
+function reloadFromDaemon() {
+  externalChangeDetected.value = false
+  void fetchConfig(false)
+}
+
+function discardChanges() {
+  draftDoc.value = structuredClone(originalDoc.value)
+  rawTomlDraft.value = originalToml.value
+  rawTomlError.value = null
+  externalChangeDetected.value = false
+  showReviewModal.value = false
+  showDangerConfirmModal.value = false
+}
+
+function requestSave() {
+  if (!hasChanges.value || saving.value || rawTomlError.value)
+    return
+  if (diff.value.newlyRiskyFields.length > 0) {
+    showDangerConfirmModal.value = true
+    return
+  }
+  void commitSave()
+}
+
+async function commitSave() {
+  showDangerConfirmModal.value = false
+  showReviewModal.value = false
   saving.value = true
   error.value = null
   saveSuccess.value = false
+
   try {
-    const res = await auth.fetchWithAuth<{ status?: string; restart_required?: boolean }>('/api/config', {
+    const tomlPayload = editorMode.value === 'raw'
+      ? rawTomlDraft.value
+      : serializeTomlConfig(draftDoc.value)
+
+    const validation = parseTomlConfig(tomlPayload)
+    if (!validation.ok) {
+      error.value = `TOML syntax error: ${validation.error}`
+      return
+    }
+
+    const res = await auth.fetchWithAuth<{ status?: string, restart_required?: boolean }>('/api/config', {
       method: 'PUT',
       headers: { 'Content-Type': 'text/plain' },
-      body: rawConfig.value,
+      body: tomlPayload,
     })
-    originalConfig.value = rawConfig.value
-    saveSuccess.value = true
-    restartRequired.value = res?.restart_required === true
+
+    originalToml.value = tomlPayload
+    originalDoc.value = validation.doc
+    draftDoc.value = structuredClone(validation.doc)
+    rawTomlDraft.value = tomlPayload
+    rawTomlError.value = null
     externalChangeDetected.value = false
+    saveSuccess.value = true
+    savedRestartRequired.value = res?.restart_required === true
+
     setTimeout(() => {
       saveSuccess.value = false
-    }, 3000)
-  } catch (err: any) {
-    error.value = err.message || 'Failed to save configuration'
-  } finally {
+    }, 5000)
+  }
+  catch (err) {
+    error.value = err instanceof Error ? err.message : 'Failed to save configuration'
+  }
+  finally {
     saving.value = false
   }
 }
 
-function resetChanges() {
-  rawConfig.value = originalConfig.value
-  externalChangeDetected.value = false
-}
-
 function handleKeyDown(event: KeyboardEvent) {
-  if ((event.metaKey || event.ctrlKey) && event.key === 's') {
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
     event.preventDefault()
-    if (hasChanges.value && !saving.value) {
-      saveConfig()
-    }
+    requestSave()
   }
 }
 
+onBeforeRouteLeave(() => {
+  if (saving.value)
+    return false
+  return !hasChanges.value || (discardDialog.value?.ask() ?? false)
+})
+
 onMounted(() => {
-  fetchConfig()
+  void Promise.all([fetchConfig(false), fetchLiveSchemaMetadata()])
   window.addEventListener('keydown', handleKeyDown)
-  // Poll for external config file changes every 10 seconds
-  syncInterval = setInterval(() => fetchConfig(true), 10_000)
+  syncInterval = setInterval(() => {
+    void fetchConfig(true)
+  }, 10_000)
 })
 
 onUnmounted(() => {
@@ -391,537 +554,748 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <DiscardChangesDialog ref="discardDialog" description="Your Configuration edits will be lost if you leave this page." />
-  <div class="h-full flex flex-col overflow-hidden bg-background text-[15px]">
-    <!-- Header -->
-    <div class="flex-shrink-0 px-6 pt-6 pb-4 border-b border-border/30">
-      <div class="flex items-center justify-between mb-4">
-        <div class="relative max-w-md">
-          <Icon icon="hugeicons:search-01" class="absolute left-3 top-1/2 -translate-y-1/2 size-4 text-muted-foreground" />
-          <input
-            v-model="searchQuery"
-            type="text"
-            aria-label="Search configuration"
-            placeholder="Search sections and setting names…"
-            class="w-full pl-10 pr-4 py-2 text-[13px] bg-card/50 border border-border/50 rounded-xl focus:outline-none focus:ring-1 focus:ring-primary/50 focus:border-primary/50 text-foreground placeholder:text-muted-foreground"
-          />
+  <DiscardChangesDialog
+    ref="discardDialog"
+    description="Your Configuration edits will be lost if you leave this page."
+  />
+
+  <div class="flex h-full flex-col overflow-hidden bg-background text-foreground">
+    <!-- Top Bar -->
+    <header class="shrink-0 border-b border-border/60 bg-background/95 px-5 py-4 backdrop-blur">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="min-w-0">
+          <h1 class="text-lg font-semibold tracking-tight">Configuration</h1>
+          <p class="text-xs text-muted-foreground">
+            Adjust daemon behavior with guided controls, live examples, and safety guardrails.
+          </p>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <div class="relative w-64 max-w-full">
+            <Icon
+              icon="hugeicons:search-01"
+              class="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
+            />
+            <input
+              v-model="searchQuery"
+              type="search"
+              aria-label="Search configuration"
+              placeholder="Filter labels, keys, descriptions…"
+              class="w-full rounded-lg border border-border bg-card/60 py-1.5 pl-8 pr-3 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              data-testid="config-search-input"
+            >
+          </div>
+
+          <button
+            type="button"
+            class="rounded-lg border border-border bg-background px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            data-testid="config-add-custom-btn"
+            @click="openAddKeyModal"
+          >
+            + Custom Key
+          </button>
+
+          <div
+            role="tablist"
+            aria-label="Configuration editor mode"
+            class="inline-flex rounded-lg border border-border bg-muted/50 p-0.5 text-xs"
+          >
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="editorMode === 'guided'"
+              class="rounded-md px-2.5 py-1 font-medium transition-colors"
+              :class="editorMode === 'guided' ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'"
+              data-testid="mode-guided-btn"
+              @click="switchToGuidedMode"
+            >
+              Guided
+            </button>
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="editorMode === 'raw'"
+              class="rounded-md px-2.5 py-1 font-medium transition-colors"
+              :class="editorMode === 'raw' ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'"
+              data-testid="mode-raw-btn"
+              @click="switchToRawMode"
+            >
+              Raw TOML
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Status banners -->
+      <div v-if="externalChangeDetected" class="mt-3 flex items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
+        <span>Configuration changed externally on disk.</span>
+        <button
+          type="button"
+          class="rounded-md border border-amber-500/50 bg-background/80 px-2.5 py-1 font-medium hover:bg-background"
+          @click="reloadFromDaemon"
+        >
+          Reload
+        </button>
+      </div>
+
+      <div v-if="error" role="alert" class="mt-3 flex items-center justify-between gap-3 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+        <span>{{ error }}</span>
+        <button type="button" class="underline" @click="error = null">Dismiss</button>
+      </div>
+
+      <div v-if="saveSuccess" role="status" class="mt-3 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-800 dark:text-emerald-300">
+        Configuration saved cleanly.
+        <strong v-if="savedRestartRequired"> Restart the daemon to apply structural changes.</strong>
+      </div>
+    </header>
+
+    <!-- Loading state -->
+    <div v-if="loading" class="flex flex-1 items-center justify-center p-8 text-sm text-muted-foreground">
+      Loading daemon configuration…
+    </div>
+
+    <!-- Raw TOML Escape Hatch -->
+    <div v-else-if="editorMode === 'raw'" class="flex flex-1 flex-col gap-3 overflow-hidden p-5">
+      <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+        <p>
+          Power-user escape hatch synced with Guided Controls. Masked secrets (<code class="rounded bg-muted px-1 font-mono">{{ MASKED_SECRET_SENTINEL }}</code>) are preserved by the daemon unless replaced.
+        </p>
+        <span
+          v-if="rawTomlError"
+          role="alert"
+          class="rounded-md border border-destructive/40 bg-destructive/10 px-2 py-0.5 font-medium text-destructive"
+          data-testid="raw-toml-error"
+        >
+          TOML syntax error: {{ rawTomlError }}
+        </span>
+        <span
+          v-else
+          class="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 font-medium text-emerald-700 dark:text-emerald-300"
+          data-testid="raw-toml-valid"
+        >
+          Valid TOML
+        </span>
+      </div>
+
+      <textarea
+        :value="rawTomlDraft"
+        spellcheck="false"
+        aria-label="Raw TOML configuration"
+        class="flex-1 resize-none rounded-xl border border-border bg-card/70 p-4 font-mono text-xs leading-relaxed text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        data-testid="raw-toml-textarea"
+        @input="onRawTomlInput"
+      />
+    </div>
+
+    <!-- Guided Subsection Layout -->
+    <div v-else class="flex min-h-0 flex-1 flex-col md:flex-row">
+      <!-- Left Subsection Navigation Rail -->
+      <aside class="shrink-0 border-b border-border/60 bg-muted/20 md:w-72 md:overflow-y-auto md:border-b-0 md:border-r">
+        <!-- Mobile compact section picker -->
+        <div class="p-3 md:hidden">
+          <label for="mobile-section-select" class="sr-only">Configuration section</label>
+          <select
+            id="mobile-section-select"
+            v-model="activeSection"
+            class="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground"
+          >
+            <optgroup v-for="group in groupedNavSections" :key="group.category" :label="group.category">
+              <option v-for="item in group.items" :key="item.id" :value="item.id">
+                {{ item.label }}{{ item.dirtyCount > 0 ? ` (${item.dirtyCount} edited)` : '' }}
+              </option>
+            </optgroup>
+          </select>
+        </div>
+
+        <!-- Desktop categorized rail -->
+        <nav aria-label="Configuration sections" class="hidden space-y-5 p-3 md:block">
+          <div v-if="groupedNavSections.length === 0" class="px-2 py-6 text-center text-xs text-muted-foreground">
+            No settings match "{{ searchQuery }}".
+          </div>
+
+          <div v-for="group in groupedNavSections" :key="group.category" class="space-y-1">
+            <p class="px-2 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+              {{ group.category }}
+            </p>
+            <button
+              v-for="item in group.items"
+              :key="item.id"
+              type="button"
+              class="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors"
+              :class="activeSection === item.id
+                ? 'bg-primary/10 font-medium text-foreground ring-1 ring-primary/30'
+                : 'text-muted-foreground hover:bg-muted/70 hover:text-foreground'"
+              :data-testid="`nav-section-${item.id}`"
+              @click="activeSection = item.id"
+            >
+              <span class="flex min-w-0 items-center gap-2">
+                <Icon :icon="item.icon" class="size-4 shrink-0 opacity-80" />
+                <span class="truncate">{{ item.label }}</span>
+              </span>
+
+              <span class="flex shrink-0 items-center gap-1">
+                <span
+                  v-if="item.dirtyCount > 0"
+                  class="rounded-full bg-amber-500 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-white tabular-nums"
+                  :title="`${item.dirtyCount} unsaved edit(s)`"
+                >
+                  {{ item.dirtyCount }}
+                </span>
+                <span
+                  v-if="item.requiresRestart"
+                  class="text-[11px] text-amber-600 dark:text-amber-400"
+                  title="Changes in this section require restarting the daemon"
+                  aria-label="Restart required"
+                >
+                  ↻
+                </span>
+              </span>
+            </button>
+          </div>
+        </nav>
+      </aside>
+
+      <!-- Active Section Fields -->
+      <main class="min-w-0 flex-1 overflow-y-auto p-5 pb-28">
+        <div class="mx-auto max-w-3xl space-y-6">
+          <div class="flex flex-wrap items-start justify-between gap-3 border-b border-border/50 pb-4">
+            <div class="space-y-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <Icon :icon="activeSectionMeta.icon" class="size-5 text-foreground/80" />
+                <h2 class="text-base font-semibold">{{ activeSectionMeta.label }}</h2>
+                <code class="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+                  {{ activeSection === '_root' ? '[root]' : `[${activeSection}]` }}
+                </code>
+                <span
+                  v-if="activeSectionMeta.requiresRestart"
+                  class="rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
+                >
+                  Restart required on change
+                </span>
+              </div>
+              <p class="text-xs text-muted-foreground">
+                {{ activeSectionMeta.description }}
+              </p>
+            </div>
+          </div>
+
+          <!-- Primary (Standard & Danger) Fields -->
+          <div v-if="primaryFields.length > 0" class="space-y-3">
+            <ConfigFieldRow
+              v-for="field in primaryFields"
+              :key="`${activeSection}.${field.key}`"
+              :field="field"
+              :value="readFieldValue(field) as any"
+              :dirty="isFieldDirty(activeSection, field.key)"
+              :input-id="`cfg-${activeSection}-${field.key}`"
+              @reset="resetFieldToDefault(field)"
+            >
+              <!-- Switch -->
+              <div v-if="field.control === 'switch'" class="flex items-center gap-3">
+                <Switch
+                  :model-value="readBooleanValue(field)"
+                  @update:model-value="updateField(field, $event)"
+                />
+                <span class="text-xs font-medium text-foreground">
+                  {{ readBooleanValue(field) ? 'Enabled' : 'Disabled' }}
+                </span>
+              </div>
+
+              <!-- Segmented -->
+              <ConfigSegmentedControl
+                v-else-if="field.control === 'segmented'"
+                :model-value="readStringValue(field)"
+                :options="field.options ?? []"
+                :option-labels="field.optionLabels"
+                :unsafe-values="field.unsafeValues"
+                :aria-label="field.label"
+                @update:model-value="updateField(field, $event)"
+              />
+
+              <!-- Select -->
+              <select
+                v-else-if="field.control === 'select'"
+                :id="`cfg-${activeSection}-${field.key}`"
+                :value="readStringValue(field)"
+                class="w-full max-w-md rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                @change="updateField(field, ($event.target as HTMLSelectElement).value)"
+              >
+                <option v-for="option in field.options ?? []" :key="option" :value="option">
+                  {{ field.optionLabels?.[option] ?? option }}
+                </option>
+              </select>
+
+              <!-- Slider -->
+              <ConfigSliderControl
+                v-else-if="field.control === 'slider'"
+                :input-id="`cfg-${activeSection}-${field.key}`"
+                :model-value="readNumberValue(field)"
+                :min="field.min ?? 0"
+                :max="field.max ?? 100"
+                :step="field.step ?? 1"
+                :unit="field.unit"
+                :aria-label="field.label"
+                @update:model-value="updateField(field, $event)"
+              />
+
+              <!-- Number -->
+              <div v-else-if="field.control === 'number'" class="flex items-center gap-2">
+                <input
+                  :id="`cfg-${activeSection}-${field.key}`"
+                  type="number"
+                  :value="readNumberValue(field)"
+                  :min="field.min"
+                  :max="field.max"
+                  :step="field.step ?? 1"
+                  class="w-40 rounded-lg border border-border bg-background px-3 py-1.5 font-mono text-sm tabular-nums text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  @input="updateField(field, ($event.target as HTMLInputElement).value)"
+                >
+                <span
+                  v-if="field.unit"
+                  class="rounded-md border border-border/70 bg-muted/60 px-2 py-1 text-xs text-muted-foreground"
+                >
+                  {{ field.unit }}
+                </span>
+              </div>
+
+              <!-- Chips -->
+              <ConfigChipListControl
+                v-else-if="field.control === 'chips'"
+                :input-id="`cfg-${activeSection}-${field.key}`"
+                :model-value="readArrayValue(field)"
+                :suggestions="field.suggestions"
+                @update:model-value="updateField(field, $event)"
+              />
+
+              <!-- Path -->
+              <ConfigPathControl
+                v-else-if="field.control === 'path'"
+                :input-id="`cfg-${activeSection}-${field.key}`"
+                :model-value="readStringValue(field)"
+                :suggestions="field.suggestions"
+                :host-suggestions="hostPathSuggestions"
+                @update:model-value="updateField(field, $event)"
+              />
+
+              <!-- Secret -->
+              <ConfigSecretControl
+                v-else-if="field.control === 'secret'"
+                :input-id="`cfg-${activeSection}-${field.key}`"
+                :model-value="readStringValue(field)"
+                :has-existing="hasExistingSecret(field)"
+                @update:model-value="updateField(field, $event)"
+                @clear="clearSecretField(field)"
+              />
+
+              <!-- Textarea -->
+              <textarea
+                v-else-if="field.control === 'textarea'"
+                :id="`cfg-${activeSection}-${field.key}`"
+                :value="readStringValue(field)"
+                rows="3"
+                class="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                @input="updateField(field, ($event.target as HTMLTextAreaElement).value)"
+              />
+
+              <!-- Text -->
+              <div v-else class="space-y-1.5">
+                <input
+                  :id="`cfg-${activeSection}-${field.key}`"
+                  type="text"
+                  :value="readStringValue(field)"
+                  :list="field.suggestions?.length ? `list-${activeSection}-${field.key}` : undefined"
+                  class="w-full rounded-lg border border-border bg-background px-3 py-1.5 font-mono text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  @input="updateField(field, ($event.target as HTMLInputElement).value)"
+                >
+                <datalist v-if="field.suggestions?.length" :id="`list-${activeSection}-${field.key}`">
+                  <option v-for="item in field.suggestions" :key="item" :value="item" />
+                </datalist>
+              </div>
+            </ConfigFieldRow>
+          </div>
+
+          <!-- Progressive Disclosure: Advanced Fields -->
+          <section v-if="advancedFields.length > 0" class="space-y-3">
+            <button
+              type="button"
+              class="flex w-full items-center justify-between rounded-xl border border-dashed border-border bg-muted/30 px-4 py-2.5 text-left text-xs font-medium text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+              :aria-expanded="isAdvancedExpanded"
+              data-testid="advanced-disclosure-toggle"
+              @click="toggleAdvanced"
+            >
+              <span>
+                {{ isAdvancedExpanded ? 'Hide' : 'Show' }} Advanced Settings ({{ advancedFields.length }})
+              </span>
+              <span aria-hidden="true">{{ isAdvancedExpanded ? '▴' : '▾' }}</span>
+            </button>
+
+            <div v-if="isAdvancedExpanded" class="space-y-3" data-testid="advanced-fields-panel">
+              <ConfigFieldRow
+                v-for="field in advancedFields"
+                :key="`${activeSection}.${field.key}`"
+                :field="field"
+                :value="readFieldValue(field) as any"
+                :dirty="isFieldDirty(activeSection, field.key)"
+                :input-id="`cfg-${activeSection}-${field.key}`"
+                @reset="resetFieldToDefault(field)"
+              >
+                <div v-if="field.control === 'switch'" class="flex items-center gap-3">
+                  <Switch
+                    :model-value="readBooleanValue(field)"
+                    @update:model-value="updateField(field, $event)"
+                  />
+                  <span class="text-xs font-medium text-foreground">
+                    {{ readBooleanValue(field) ? 'Enabled' : 'Disabled' }}
+                  </span>
+                </div>
+
+                <ConfigSegmentedControl
+                  v-else-if="field.control === 'segmented'"
+                  :model-value="readStringValue(field)"
+                  :options="field.options ?? []"
+                  :option-labels="field.optionLabels"
+                  :unsafe-values="field.unsafeValues"
+                  :aria-label="field.label"
+                  @update:model-value="updateField(field, $event)"
+                />
+
+                <select
+                  v-else-if="field.control === 'select'"
+                  :id="`cfg-${activeSection}-${field.key}`"
+                  :value="readStringValue(field)"
+                  class="w-full max-w-md rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  @change="updateField(field, ($event.target as HTMLSelectElement).value)"
+                >
+                  <option v-for="option in field.options ?? []" :key="option" :value="option">
+                    {{ field.optionLabels?.[option] ?? option }}
+                  </option>
+                </select>
+
+                <ConfigSliderControl
+                  v-else-if="field.control === 'slider'"
+                  :input-id="`cfg-${activeSection}-${field.key}`"
+                  :model-value="readNumberValue(field)"
+                  :min="field.min ?? 0"
+                  :max="field.max ?? 100"
+                  :step="field.step ?? 1"
+                  :unit="field.unit"
+                  :aria-label="field.label"
+                  @update:model-value="updateField(field, $event)"
+                />
+
+                <div v-else-if="field.control === 'number'" class="flex items-center gap-2">
+                  <input
+                    :id="`cfg-${activeSection}-${field.key}`"
+                    type="number"
+                    :value="readNumberValue(field)"
+                    :min="field.min"
+                    :max="field.max"
+                    :step="field.step ?? 1"
+                    class="w-40 rounded-lg border border-border bg-background px-3 py-1.5 font-mono text-sm tabular-nums text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    @input="updateField(field, ($event.target as HTMLInputElement).value)"
+                  >
+                  <span
+                    v-if="field.unit"
+                    class="rounded-md border border-border/70 bg-muted/60 px-2 py-1 text-xs text-muted-foreground"
+                  >
+                    {{ field.unit }}
+                  </span>
+                </div>
+
+                <ConfigChipListControl
+                  v-else-if="field.control === 'chips'"
+                  :input-id="`cfg-${activeSection}-${field.key}`"
+                  :model-value="readArrayValue(field)"
+                  :suggestions="field.suggestions"
+                  @update:model-value="updateField(field, $event)"
+                />
+
+                <ConfigPathControl
+                  v-else-if="field.control === 'path'"
+                  :input-id="`cfg-${activeSection}-${field.key}`"
+                  :model-value="readStringValue(field)"
+                  :suggestions="field.suggestions"
+                  :host-suggestions="hostPathSuggestions"
+                  @update:model-value="updateField(field, $event)"
+                />
+
+                <ConfigSecretControl
+                  v-else-if="field.control === 'secret'"
+                  :input-id="`cfg-${activeSection}-${field.key}`"
+                  :model-value="readStringValue(field)"
+                  :has-existing="hasExistingSecret(field)"
+                  @update:model-value="updateField(field, $event)"
+                  @clear="clearSecretField(field)"
+                />
+
+                <textarea
+                  v-else-if="field.control === 'textarea'"
+                  :id="`cfg-${activeSection}-${field.key}`"
+                  :value="readStringValue(field)"
+                  rows="3"
+                  class="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  @input="updateField(field, ($event.target as HTMLTextAreaElement).value)"
+                />
+
+                <div v-else class="space-y-1.5">
+                  <input
+                    :id="`cfg-${activeSection}-${field.key}`"
+                    type="text"
+                    :value="readStringValue(field)"
+                    :list="field.suggestions?.length ? `list-adv-${activeSection}-${field.key}` : undefined"
+                    class="w-full rounded-lg border border-border bg-background px-3 py-1.5 font-mono text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    @input="updateField(field, ($event.target as HTMLInputElement).value)"
+                  >
+                  <datalist v-if="field.suggestions?.length" :id="`list-adv-${activeSection}-${field.key}`">
+                    <option v-for="item in field.suggestions" :key="item" :value="item" />
+                  </datalist>
+                </div>
+              </ConfigFieldRow>
+            </div>
+          </section>
+
+          <!-- Unknown / Custom TOML Keys Preserved in Section -->
+          <section v-if="activeUnknownKeys.length > 0" class="space-y-2 rounded-xl border border-border/60 bg-card/40 p-4">
+            <h3 class="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+              Custom keys in this section
+            </h3>
+            <div v-for="entry in activeUnknownKeys" :key="entry.key" class="flex flex-wrap items-center gap-2">
+              <code class="min-w-36 rounded bg-muted px-2 py-1 font-mono text-xs text-foreground">{{ entry.key }}</code>
+              <input
+                type="text"
+                :value="formatDiffValue(entry.value)"
+                class="min-w-0 flex-1 rounded-lg border border-border bg-background px-2.5 py-1 font-mono text-xs text-foreground"
+                @input="updateUnknownKey(entry.key, ($event.target as HTMLInputElement).value)"
+              >
+              <button
+                type="button"
+                class="rounded-md border border-border px-2 py-1 text-xs text-muted-foreground hover:border-destructive/50 hover:text-destructive"
+                @click="removeUnknownKey(entry.key)"
+              >
+                Remove
+              </button>
+            </div>
+          </section>
+        </div>
+      </main>
+    </div>
+
+    <!-- Sticky Save Bar -->
+    <footer
+      v-if="hasChanges"
+      class="shrink-0 border-t border-border bg-background/95 px-5 py-3 shadow-lg backdrop-blur"
+      data-testid="config-sticky-save-bar"
+    >
+      <div class="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-3">
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+          <span class="inline-flex items-center gap-1.5 font-medium text-foreground">
+            <span class="size-2 rounded-full bg-amber-500" />
+            {{ diff.modifiedFields.length }} unsaved change{{ diff.modifiedFields.length === 1 ? '' : 's' }}
+          </span>
+          <span
+            v-if="diff.requiresRestart"
+            class="rounded-full border border-amber-500/40 bg-amber-500/10 px-2.5 py-0.5 font-medium text-amber-700 dark:text-amber-300"
+            data-testid="save-bar-restart-notice"
+          >
+            Restart required after save
+          </span>
+          <span
+            v-if="diff.newlyRiskyFields.length > 0"
+            class="rounded-full border border-destructive/40 bg-destructive/10 px-2.5 py-0.5 font-medium text-destructive"
+          >
+            {{ diff.newlyRiskyFields.length }} security guardrail change{{ diff.newlyRiskyFields.length === 1 ? '' : 's' }}
+          </span>
         </div>
 
         <div class="flex items-center gap-2">
           <button
-            v-if="hasChanges"
-            @click="resetChanges"
-            class="px-3 py-1.5 text-[12px] font-medium rounded-xl text-muted-foreground hover:text-foreground hover:bg-card/50 transition-colors"
+            type="button"
+            class="rounded-lg border border-border px-3 py-1.5 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
+            data-testid="config-discard-btn"
+            @click="discardChanges"
           >
             Discard
           </button>
           <button
-            @click="saveConfig"
-            :disabled="!hasChanges || saving"
-            class="px-4 py-1.5 text-[12px] font-medium rounded-xl transition-all flex items-center gap-1.5"
-            :class="hasChanges
-              ? 'bg-foreground text-background hover:opacity-90'
-              : 'bg-card/50 text-muted-foreground cursor-not-allowed'"
+            type="button"
+            class="rounded-lg border border-border px-3 py-1.5 text-xs font-medium text-foreground hover:bg-muted"
+            data-testid="config-review-btn"
+            @click="showReviewModal = true"
           >
-            <Icon v-if="saving" icon="hugeicons:loading-03" class="size-3.5 animate-spin" />
-            <Icon v-else-if="saveSuccess" icon="hugeicons:tick-02" class="size-3.5" />
-            <Icon v-else icon="hugeicons:floppy-disk" class="size-3.5" />
-            {{ saving ? 'Saving...' : saveSuccess ? 'Saved' : 'Save' }}
+            Review Changes
           </button>
-          
           <button
-            @click="openAddModal"
-            class="px-4 py-1.5 text-[12px] font-medium rounded-xl bg-card/50 text-foreground border border-border/50 hover:bg-card transition-all flex items-center gap-1.5"
+            type="button"
+            class="rounded-lg bg-primary px-4 py-1.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
+            :disabled="saving || Boolean(rawTomlError)"
+            data-testid="config-save-btn"
+            @click="requestSave"
           >
-            <Icon icon="hugeicons:add-01" class="size-3.5" />
-            New Entry
+            {{ saving ? 'Saving…' : 'Save (⌘S)' }}
           </button>
         </div>
       </div>
+    </footer>
 
-      <label class="flex flex-wrap items-center gap-2 text-sm">
-        <span>Configuration section</span>
-        <select
-          :value="visibleSection?.name ?? ''"
-          :disabled="matchingSections.length === 0"
-          class="max-w-full rounded-md border bg-background px-3 py-2 text-sm"
-          @change="activeSection = ($event.target as HTMLSelectElement).value"
-        >
-          <option v-if="matchingSections.length === 0" value="">No matches</option>
-          <option v-for="section in matchingSections" :key="section.name" :value="section.name">{{ section.name }}</option>
-        </select>
-      </label>
-    </div>
-
-    <!-- Content -->
-    <div class="flex-1 overflow-hidden">
-      <div v-if="loading" class="flex-1 flex items-center justify-center h-full">
-        <Icon icon="hugeicons:loading-03" class="size-6 animate-spin text-muted-foreground" />
-      </div>
-
-      <div v-else-if="error && !rawConfig" class="flex-1 flex items-center justify-center h-full px-6">
-        <div class="max-w-md w-full p-6 rounded-lg border border-border/50 bg-destructive/5 text-center">
-          <Icon icon="hugeicons:alert-01" class="size-8 text-destructive mx-auto mb-3" />
-          <h3 class="text-lg font-medium text-foreground mb-2">Failed to load configuration</h3>
-          <p class="text-sm text-muted-foreground mb-4">{{ error }}</p>
-          <button
-            @click="() => fetchConfig()"
-            class="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 transition-opacity"
-          >
-            Try Again
-          </button>
+    <!-- Review Changes Modal -->
+    <div
+      v-if="showReviewModal"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="review-changes-title"
+    >
+      <div class="w-full max-w-xl space-y-4 rounded-2xl border border-border bg-background p-6 shadow-2xl">
+        <div class="flex items-center justify-between">
+          <h2 id="review-changes-title" class="text-base font-semibold">Review Changes</h2>
+          <button type="button" class="rounded px-2 py-1 text-muted-foreground hover:bg-muted" @click="showReviewModal = false">×</button>
         </div>
-      </div>
 
-      <div v-else class="h-full overflow-auto">
-        <!-- Restart notice banner -->
-        <div v-if="restartRequired" class="sticky top-0 z-10 px-6 py-2 bg-amber-500/10 border-b border-amber-500/20">
-          <div class="flex items-center justify-between gap-2 text-[13px] text-amber-600 dark:text-amber-400">
-            <div class="flex items-center gap-2">
-              <Icon icon="hugeicons:information-circle" class="size-4 shrink-0" />
-              <span>Configuration saved. Restart the daemon for provider or subsystem changes to take effect.</span>
+        <div class="max-h-80 space-y-2 overflow-y-auto">
+          <div
+            v-for="item in diff.modifiedFields"
+            :key="`${item.section}.${item.key}`"
+            class="rounded-lg border border-border/70 bg-card/50 p-3 text-xs"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="font-medium text-foreground">{{ item.label }}</span>
+              <code class="font-mono text-[11px] text-muted-foreground">{{ item.section }}.{{ item.key }}</code>
             </div>
-            <button class="text-[12px] underline hover:no-underline" @click="restartRequired = false">
-              Dismiss
-            </button>
+            <div class="mt-1.5 flex flex-wrap items-center gap-2 font-mono text-[11px]">
+              <span class="rounded bg-muted px-1.5 py-0.5 text-muted-foreground line-through">
+                {{ formatDiffValue(item.previousValue) }}
+              </span>
+              <span>→</span>
+              <span class="rounded bg-primary/10 px-1.5 py-0.5 text-foreground">
+                {{ formatDiffValue(item.nextValue) }}
+              </span>
+            </div>
           </div>
         </div>
 
-        <!-- Error banner -->
-        <div v-if="error" class="sticky top-0 z-10 px-6 py-2 border-b border-destructive/20">
-          <div class="flex items-center gap-2 text-[13px] text-destructive">
-            <Icon icon="hugeicons:alert-01" class="size-4" />
-            <span>{{ error }}</span>
-            <button @click="error = null" class="ml-auto hover:opacity-70">
-              <Icon icon="hugeicons:cancel-01" class="size-4" />
-            </button>
-          </div>
-        </div>
-
-        <!-- External change banner -->
-        <div v-if="externalChangeDetected && !hasChanges" class="sticky top-0 z-10 px-6 py-2 border-b border-border/30">
-          <div class="flex items-center gap-2 text-[13px] text-foreground">
-            <Icon icon="hugeicons:refresh" class="size-4 text-muted-foreground" />
-            <span class="text-muted-foreground">Config file updated externally — reloaded.</span>
-            <button @click="externalChangeDetected = false" class="ml-auto hover:opacity-70 text-muted-foreground">
-              <Icon icon="hugeicons:cancel-01" class="size-4" />
-            </button>
-          </div>
-        </div>
-        <div v-if="externalChangeDetected && hasChanges" class="sticky top-0 z-10 px-6 py-2 border-b border-border/30">
-          <div class="flex items-center gap-2 text-[13px]">
-            <Icon icon="hugeicons:alert-circle" class="size-4 text-amber-500" />
-            <span class="text-amber-600">Config file changed on disk while you have unsaved edits.</span>
-            <button @click="reloadFromFile" class="ml-2 text-[12px] font-medium text-foreground underline underline-offset-2 hover:opacity-70">Reload from file</button>
-            <button @click="externalChangeDetected = false" class="ml-auto hover:opacity-70 text-muted-foreground">
-              <Icon icon="hugeicons:cancel-01" class="size-4" />
-            </button>
-          </div>
-        </div>
-
-        <!-- Table -->
-        <div class="px-6 py-4">
-          <div v-if="filteredSections.length === 0" class="flex items-center justify-center py-12">
-            <p class="text-muted-foreground text-[13px]">No configuration entries found.</p>
-          </div>
-
-          <div v-else class="space-y-6">
-            <section v-for="section in filteredSections" :key="section.name">
-              <div class="flex items-center gap-2 mb-3">
-                <Icon :icon="section.icon" class="size-4 text-muted-foreground" />
-                <h2 class="text-[16px] font-medium text-foreground">{{ section.name }}</h2>
-                <span class="text-[12px] text-muted-foreground">{{ section.description }}</span>
-              </div>
-
-              <!-- Table structure -->
-              <div class="max-w-full overflow-x-auto rounded-xl border border-border/40 bg-card/20" role="region" :aria-label="`${section.name} configuration entries`" tabindex="0">
-                <!-- Header row -->
-                <div class="grid min-w-[600px] grid-cols-[1fr_80px_2fr] gap-4 px-4 py-2.5 bg-card/40 border-b border-border/30 text-[11px] font-medium text-muted-foreground uppercase tracking-wider">
-                  <div>Key</div>
-                  <div>Type</div>
-                  <div>Value</div>
-                </div>
-
-                <!-- Data rows -->
-                <div
-                  v-for="entry in section.entries"
-                  :key="`${section.name}-${entry.key}`"
-                  class="grid min-w-[600px] grid-cols-[1fr_80px_2fr] gap-4 px-4 py-3 border-b border-border/20 last:border-0 hover:bg-card/30 transition-colors group"
-                >
-                  <!-- Key -->
-                  <div class="flex items-center gap-2 min-w-0">
-                    <span class="font-mono text-[13px] text-foreground truncate" :title="entry.key">
-                      {{ entry.key }}
-                    </span>
-                  </div>
-
-                  <!-- Type badge -->
-                  <div class="flex items-center">
-                    <span
-                      class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-medium bg-card/60"
-                      :class="getTypeColor(entry.type)"
-                    >
-                      <Icon :icon="getTypeIcon(entry.type)" class="size-3" />
-                      {{ entry.type }}
-                    </span>
-                  </div>
-
-                  <!-- Value -->
-                  <div class="flex items-center min-w-0">
-                    <!-- Boolean toggle -->
-                    <select
-                      v-if="entry.section === 'memory' && entry.key === 'backend' && entry.type === 'string'"
-                      :value="entry.value"
-                      aria-label="Memory backend"
-                      class="max-w-full rounded-md border bg-background px-3 py-2 text-sm"
-                      @change="updateEntry(entry, ($event.target as HTMLSelectElement).value)"
-                    >
-                      <option v-if="!memoryBackendOptions.includes(entry.value)" :value="entry.value">{{ entry.value }} (current)</option>
-                      <option v-for="backend in memoryBackendOptions" :key="backend" :value="backend">{{ backend }}</option>
-                    </select>
-                    <template v-else-if="entry.type === 'boolean'">
-                      <button
-                        @click="toggleBoolean(entry)"
-                        class="flex items-center gap-2 px-3 py-1 rounded-lg transition-colors hover:bg-card/40"
-                        :class="entry.value === 'true' ? 'text-emerald-600' : 'text-muted-foreground'"
-                      >
-                        <Icon
-                          :icon="entry.value === 'true' ? 'hugeicons:toggle-on' : 'hugeicons:toggle-off'"
-                          class="size-5"
-                        />
-                        <span class="text-[13px] font-medium">{{ entry.value }}</span>
-                      </button>
-                    </template>
-
-                    <!-- Editable text input -->
-                    <template v-else-if="editingValueCell === cellId(entry)">
-                      <input
-                        v-model="editDraft"
-                        @blur="updateEntry(entry, editDraft)"
-                        @keydown.enter.prevent="updateEntry(entry, editDraft)"
-                        @keydown.escape.prevent="clearEditing"
-                        autofocus
-                        class="flex-1 px-3 py-1.5 font-mono text-[13px] bg-card/60 border border-primary/50 rounded-lg focus:outline-none focus:ring-1 focus:ring-primary/50 text-foreground"
-                      />
-                    </template>
-
-                    <!-- Display value (click to edit) -->
-                    <template v-else>
-                      <button
-                        @click="startValueEdit(entry)"
-                        class="flex-1 text-left px-3 py-1.5 font-mono text-[13px] text-foreground bg-transparent hover:bg-card/40 rounded-lg transition-colors truncate group-hover:bg-card/40"
-                      >
-                        <span v-if="isApiLikeKey(entry.key) || (entry.type === 'string' && isMaskedPlaceholder(entry.value))" class="text-muted-foreground italic">
-                          {{ displayValue(entry) }}
-                        </span>
-                        <span v-else-if="entry.type === 'array' || entry.type === 'object'" class="text-muted-foreground">
-                          {{ displayValue(entry).length > 50 ? displayValue(entry).slice(0, 50) + '...' : displayValue(entry) }}
-                        </span>
-                        <span v-else>{{ displayValue(entry) || '(empty)' }}</span>
-                      </button>
-                      <button
-                        @click="startValueEdit(entry)"
-                        class="ml-2 p-1 rounded text-muted-foreground hover:text-foreground hover:bg-card/50 opacity-0 group-hover:opacity-100 transition-all flex-shrink-0"
-                        aria-label="Edit value"
-                        title="Edit value"
-                      >
-                        <Icon
-                          icon="hugeicons:pencil-edit-01"
-                          class="size-3.5"
-                        />
-                      </button>
-                    </template>
-                  </div>
-                </div>
-              </div>
-            </section>
-          </div>
-        </div>
-
-        <!-- Footer -->
-        <div class="sticky bottom-0 px-6 py-2 border-t border-border/30 bg-background/95 backdrop-blur flex items-center justify-between text-[11px] text-muted-foreground">
-          <div class="flex items-center gap-4">
-            <span class="flex items-center gap-1">
-              <Icon icon="hugeicons:keyboard" class="size-3.5" />
-              <kbd class="px-1.5 py-0.5 bg-card/60 rounded text-[10px]">⌘S</kbd> to save
-            </span>
-            <span v-if="hasChanges" class="flex items-center gap-1 text-amber-600">
-              <Icon icon="hugeicons:pencil-edit-01" class="size-3" />
-              Unsaved changes
-            </span>
-          </div>
-          <div class="flex items-center gap-3">
-            <span>{{ sections.reduce((acc, s) => acc + s.entries.length, 0) }} entries</span>
-            <span>{{ sections.length }} sections</span>
-          </div>
+        <div class="flex justify-end gap-2 border-t border-border/60 pt-3">
+          <button type="button" class="rounded-lg border border-border px-3 py-1.5 text-xs" @click="showReviewModal = false">Close</button>
+          <button type="button" class="rounded-lg bg-primary px-4 py-1.5 text-xs font-medium text-primary-foreground" @click="requestSave">Save Changes</button>
         </div>
       </div>
     </div>
 
-    <!-- Add Entry Modal -->
-    <Teleport to="body">
-      <div
-        v-if="showAddModal"
-        class="modal-host fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50"
-        @click.self="showAddModal = false"
-      >
-        <div class="modal-panel w-full max-w-2xl mx-4 mb-4 sm:mb-0 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
-          <!-- Header -->
-          <div class="modal-header flex items-center justify-between px-5 py-4 border-b flex-shrink-0">
-            <div class="flex items-center gap-2">
-              <Icon icon="hugeicons:add-01" class="size-4 modal-text-muted" />
-              <span class="text-[14px] font-semibold modal-text">New Config Entry</span>
-            </div>
-            <button
-              @click="showAddModal = false"
-              class="size-7 flex items-center justify-center rounded-xl modal-btn-ghost transition-colors"
-            >
-              <Icon icon="hugeicons:cancel-01" class="size-4 modal-text-muted" />
-            </button>
-          </div>
+    <!-- Danger Confirmation Modal -->
+    <div
+      v-if="showDangerConfirmModal"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+      role="alertdialog"
+      aria-modal="true"
+      aria-labelledby="danger-confirm-title"
+      data-testid="danger-confirm-modal"
+    >
+      <div class="w-full max-w-lg space-y-4 rounded-2xl border border-destructive/60 bg-background p-6 shadow-2xl">
+        <h2 id="danger-confirm-title" class="text-base font-semibold text-destructive">
+          Confirm weakened security settings
+        </h2>
+        <p class="text-xs leading-relaxed text-muted-foreground">
+          You are about to save {{ diff.newlyRiskyFields.length }} high-impact change{{ diff.newlyRiskyFields.length === 1 ? '' : 's' }} that relax Owly’s default safety guardrails:
+        </p>
 
-          <!-- Body: two-column layout -->
-          <div class="flex flex-1 overflow-hidden min-h-0">
-            <!-- Left: form -->
-            <div class="flex-1 px-5 py-4 space-y-4 overflow-y-auto modal-border-r">
-              <!-- Section -->
-              <div class="space-y-1.5 relative">
-                <label class="text-[11px] font-medium modal-text-muted uppercase tracking-wider">Section</label>
-                <input
-                  v-model="newEntrySection"
-                  type="text"
-                  placeholder="e.g. agent, channels_config.telegram"
-                  class="modal-input w-full px-3 py-2 text-[13px] font-mono rounded-xl focus:outline-none"
-                  @focus="sectionDropdownOpen = true"
-                  @blur="onSectionBlur"
-                  @input="sectionDropdownOpen = true"
-                  autocomplete="off"
-                />
-                <!-- Custom dropdown -->
-                <div
-                  v-if="sectionDropdownOpen && sectionSuggestions.length"
-                  class="modal-dropdown absolute left-0 right-0 top-full mt-1 z-10 rounded-xl overflow-hidden shadow-lg max-h-52 overflow-y-auto"
-                >
-                  <button
-                    v-for="name in sectionSuggestions"
-                    :key="name"
-                    type="button"
-                    @mousedown.prevent="selectSection(name)"
-                    class="modal-dropdown-item w-full text-left px-3 py-2 text-[13px] font-mono"
-                  >
-                    {{ name }}
-                  </button>
-                </div>
-              </div>
+        <ul class="max-h-64 space-y-2 overflow-y-auto">
+          <li
+            v-for="item in diff.newlyRiskyFields"
+            :key="`${item.section}.${item.key}`"
+            class="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs"
+          >
+            <p class="font-semibold text-destructive">
+              {{ item.label }} (<code class="font-mono">{{ item.section }}.{{ item.key }} = {{ formatDiffValue(item.nextValue) }}</code>)
+            </p>
+            <p v-if="item.warning" class="mt-1 text-destructive/90">{{ item.warning }}</p>
+          </li>
+        </ul>
 
-              <!-- Key -->
-              <div class="space-y-1.5">
-                <label class="text-[11px] font-medium modal-text-muted uppercase tracking-wider">Key</label>
-                <input
-                  v-model="newEntryKey"
-                  type="text"
-                  placeholder="e.g. max_tool_iterations"
-                  autofocus
-                  class="modal-input w-full px-3 py-2 text-[13px] font-mono rounded-xl focus:outline-none"
-                />
-                <!-- Selected field hint -->
-                <div v-if="selectedSchemaField" class="flex flex-col gap-1 pt-1">
-                  <p class="text-[12px] modal-text-muted leading-relaxed">{{ selectedSchemaField.description }}</p>
-                  <div class="flex flex-wrap gap-1.5 pt-0.5">
-                    <span v-if="selectedSchemaField.default" class="text-[11px] modal-text-muted">
-                      Default: <code class="modal-code">{{ selectedSchemaField.default }}</code>
-                    </span>
-                    <span v-if="selectedSchemaField.options" class="text-[11px] modal-text-muted">
-                      Options: <code class="modal-code">{{ selectedSchemaField.options.join(' | ') }}</code>
-                    </span>
-                  </div>
-                </div>
-              </div>
-
-              <!-- Value -->
-              <div class="space-y-1.5">
-                <label class="text-[11px] font-medium modal-text-muted uppercase tracking-wider">Value</label>
-                <!-- Enum select when options known -->
-                <select
-                  v-if="selectedSchemaField?.options"
-                  v-model="newEntryValue"
-                  class="modal-input w-full px-3 py-2 text-[13px] font-mono rounded-xl focus:outline-none"
-                >
-                  <option value="" disabled>Select an option...</option>
-                  <option v-for="opt in selectedSchemaField.options" :key="opt" :value="opt">{{ opt }}</option>
-                </select>
-                <input
-                  v-else
-                  v-model="newEntryValue"
-                  type="text"
-                  :placeholder="selectedSchemaField?.example ? `e.g. ${selectedSchemaField.example}` : 'true, 42, or &quot;some text&quot;'"
-                  @keydown.enter="addNewEntry"
-                  class="modal-input w-full px-3 py-2 text-[13px] font-mono rounded-xl focus:outline-none"
-                />
-              </div>
-            </div>
-
-            <!-- Right: schema browser -->
-            <div class="w-64 flex-shrink-0 flex flex-col overflow-hidden modal-sidebar">
-              <div class="px-4 py-3 border-b modal-border-b flex-shrink-0">
-                <p class="text-[11px] font-medium modal-text-muted uppercase tracking-wider">
-                  Available keys
-                  <span v-if="schemaFieldsForSection.length" class="ml-1 normal-case font-normal">for [{{ newEntrySection === 'General' ? 'root' : newEntrySection }}]</span>
-                </p>
-              </div>
-              <div class="flex-1 overflow-y-auto py-1">
-                <div v-if="schemaFieldsForSection.length === 0" class="px-4 py-6 text-center">
-                  <p class="text-[12px] modal-text-muted">No schema info available for this section.</p>
-                  <p class="text-[11px] modal-text-muted mt-1 opacity-60">You can still add custom keys.</p>
-                </div>
-                <button
-                  v-for="field in schemaFieldsForSection"
-                  :key="field.key"
-                  @click="selectSchemaField(field)"
-                  class="w-full text-left px-4 py-2.5 transition-colors modal-field-btn"
-                  :class="newEntryKey === field.key ? 'modal-field-active' : ''"
-                >
-                  <div class="flex items-center gap-2 min-w-0">
-                    <span class="font-mono text-[12px] modal-text truncate">{{ field.key }}</span>
-                    <span class="text-[10px] flex-shrink-0" :class="getTypeColor(field.type)">{{ field.type }}</span>
-                  </div>
-                  <p class="text-[11px] modal-text-muted leading-relaxed mt-0.5 truncate">{{ field.description }}</p>
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <!-- Footer -->
-          <div class="modal-header flex items-center justify-end gap-2 px-5 py-4 border-t flex-shrink-0">
-            <button
-              @click="showAddModal = false"
-              class="px-4 py-1.5 text-[13px] modal-text-muted hover:modal-text modal-btn-ghost rounded-xl transition-colors"
-            >
-              Cancel
-            </button>
-            <button
-              @click="addNewEntry"
-              :disabled="!newEntryKey.trim()"
-              class="modal-btn-primary px-4 py-1.5 text-[13px] font-semibold rounded-xl disabled:opacity-30 disabled:cursor-not-allowed transition-all"
-            >
-              Add Entry
-            </button>
-          </div>
+        <div class="flex justify-end gap-2 border-t border-border/60 pt-3">
+          <button type="button" class="rounded-lg border border-border px-3.5 py-1.5 text-xs" @click="showDangerConfirmModal = false">
+            Cancel
+          </button>
+          <button
+            type="button"
+            class="rounded-lg bg-destructive px-4 py-1.5 text-xs font-medium text-destructive-foreground"
+            data-testid="danger-confirm-save-btn"
+            @click="commitSave"
+          >
+            Confirm &amp; Save
+          </button>
         </div>
       </div>
-    </Teleport>
+    </div>
+
+    <!-- Add Custom Key Modal -->
+    <div
+      v-if="showAddKeyModal"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="add-custom-key-title"
+    >
+      <div class="w-full max-w-md space-y-4 rounded-2xl border border-border bg-background p-6 shadow-2xl">
+        <div class="flex items-center justify-between">
+          <h2 id="add-custom-key-title" class="text-base font-semibold">Add Custom TOML Key</h2>
+          <button type="button" class="rounded px-2 py-1 text-muted-foreground hover:bg-muted" @click="showAddKeyModal = false">×</button>
+        </div>
+
+        <div class="space-y-3 text-xs">
+          <div class="space-y-1">
+            <label for="custom-section-input" class="block font-medium">Section (use `_root` for top-level)</label>
+            <input
+              id="custom-section-input"
+              v-model="customKeySection"
+              type="text"
+              class="w-full rounded-lg border border-border bg-background px-3 py-1.5 font-mono text-sm"
+            >
+          </div>
+          <div class="space-y-1">
+            <label for="custom-key-input" class="block font-medium">Key name</label>
+            <input
+              id="custom-key-input"
+              v-model="customKeyName"
+              type="text"
+              placeholder="e.g. custom_flag"
+              class="w-full rounded-lg border border-border bg-background px-3 py-1.5 font-mono text-sm"
+            >
+          </div>
+          <div class="space-y-1">
+            <label for="custom-type-select" class="block font-medium">Value type</label>
+            <select
+              id="custom-type-select"
+              v-model="customKeyType"
+              class="w-full rounded-lg border border-border bg-background px-3 py-1.5 text-sm"
+            >
+              <option value="string">String</option>
+              <option value="number">Number</option>
+              <option value="boolean">Boolean (true/false)</option>
+              <option value="array">String Array (comma-separated)</option>
+            </select>
+          </div>
+          <div class="space-y-1">
+            <label for="custom-value-input" class="block font-medium">Value</label>
+            <input
+              id="custom-value-input"
+              v-model="customKeyValue"
+              type="text"
+              class="w-full rounded-lg border border-border bg-background px-3 py-1.5 font-mono text-sm"
+            >
+          </div>
+        </div>
+
+        <div class="flex justify-end gap-2 border-t border-border/60 pt-3">
+          <button type="button" class="rounded-lg border border-border px-3 py-1.5 text-xs" @click="showAddKeyModal = false">Cancel</button>
+          <button
+            type="button"
+            class="rounded-lg bg-primary px-4 py-1.5 text-xs font-medium text-primary-foreground disabled:opacity-50"
+            :disabled="!customKeyName.trim()"
+            @click="submitCustomKey"
+          >
+            Add Key
+          </button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
-
-<style scoped>
-kbd {
-  font-family: inherit;
-}
-
-/* Modal uses explicit CSS variables so it renders correctly in both
-   light and dark mode regardless of Teleport placement outside .dark scope */
-.modal-host {
-  color-scheme: light dark;
-}
-
-.modal-panel {
-  background-color: var(--card);
-  border: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
-}
-
-.modal-header {
-  border-color: color-mix(in srgb, var(--border) 40%, transparent);
-}
-
-.modal-border-r {
-  border-right: 1px solid color-mix(in srgb, var(--border) 30%, transparent);
-}
-
-.modal-border-b {
-  border-bottom-color: color-mix(in srgb, var(--border) 30%, transparent);
-}
-
-.modal-sidebar {
-  background-color: color-mix(in srgb, var(--card) 60%, var(--background) 40%);
-}
-
-.modal-text {
-  color: var(--foreground);
-}
-
-.modal-text-muted {
-  color: var(--muted-foreground);
-}
-
-.modal-input {
-  background-color: var(--background);
-  border: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
-  color: var(--foreground);
-  transition: box-shadow 0.15s, border-color 0.15s;
-}
-
-.modal-input::placeholder {
-  color: color-mix(in srgb, var(--muted-foreground) 40%, transparent);
-}
-
-.modal-input:focus {
-  border-color: color-mix(in srgb, var(--primary) 50%, transparent);
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary) 30%, transparent);
-}
-
-.modal-code {
-  font-family: ui-monospace, monospace;
-  font-size: 0.85em;
-  color: var(--foreground);
-  opacity: 0.8;
-}
-
-.modal-btn-ghost {
-  color: var(--muted-foreground);
-}
-
-.modal-btn-ghost:hover {
-  background-color: color-mix(in srgb, var(--muted) 50%, transparent);
-  color: var(--foreground);
-}
-
-.modal-field-btn {
-  border-bottom: 1px solid color-mix(in srgb, var(--border) 20%, transparent);
-}
-
-.modal-field-btn:hover {
-  background-color: color-mix(in srgb, var(--card) 80%, var(--muted) 20%);
-}
-
-.modal-field-active {
-  background-color: color-mix(in srgb, var(--primary) 8%, transparent);
-}
-
-.modal-btn-primary {
-  background-color: var(--foreground);
-  color: var(--background);
-}
-
-.modal-btn-primary:hover {
-  opacity: 0.9;
-}
-
-.modal-dropdown {
-  background-color: var(--card);
-  border: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
-}
-
-.modal-dropdown-item {
-  color: var(--foreground);
-  border-bottom: 1px solid color-mix(in srgb, var(--border) 15%, transparent);
-}
-
-.modal-dropdown-item:last-child {
-  border-bottom: none;
-}
-
-.modal-dropdown-item:hover {
-  background-color: color-mix(in srgb, var(--muted) 50%, transparent);
-  color: var(--foreground);
-}
-</style>

@@ -57,7 +57,7 @@ onMounted(refresh)
       </div>
     </dl>
     <SkillProfilePreview v-if="section === 'agent'" />
-    <RouterLink v-if="section === 'agent'" to="/settings/providers" class="inline-block rounded-md border px-3 py-2 text-sm hover:bg-muted">Manage providers</RouterLink>
+    <RouterLink v-if="section === 'agent'" to="/settings/models" class="inline-block rounded-md border px-3 py-2 text-sm hover:bg-muted">Manage providers</RouterLink>
     <RouterLink v-else to="/authentication" class="inline-block rounded-md border px-3 py-2 text-sm hover:bg-muted">Manage device pairing</RouterLink>
   </div>
 </template>
