@@ -262,7 +262,7 @@ function formatElapsed(ms?: number): string {
       Skill profile: {{ activeSkillProfile }}
     </div>
     <!-- Empty State (Landing Page) -->
-    <div v-if="messages.length === 0" class="flex-1 flex flex-col items-center justify-center px-6 pb-32 select-none overflow-y-auto">
+    <div v-if="messages.length === 0" class="flex-1 flex flex-col items-center justify-center px-6 pb-32 overflow-y-auto">
       <div class="w-full max-w-[720px] flex flex-col items-center">
         <!-- Integrated Input Card with Mascot peeking from behind -->
         <div class="w-full relative mt-12 z-0">

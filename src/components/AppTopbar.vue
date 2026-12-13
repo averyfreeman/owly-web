@@ -8,7 +8,7 @@ const props = defineProps<{ mobileOpen: boolean; expanded: boolean }>()
 const emit = defineEmits<{ toggleSidebar: [] }>()
 
 const route = useRoute()
-const isMobile = useMediaQuery('(max-width: 767px)')
+const isMobile = useMediaQuery('(max-width: 639px)')
 const toggleButton = ref<HTMLButtonElement | null>(null)
 
 const pageLabelMap: Record<string, string> = {

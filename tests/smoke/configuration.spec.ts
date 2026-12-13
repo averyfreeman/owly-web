@@ -317,3 +317,66 @@ test('maintains zero horizontal overflow at desktop minimum width (900x640) in b
     expect(hasHorizontalOverflow, `Unexpected horizontal overflow at 900px in ${theme} theme`).toBe(false)
   }
 })
+
+test('auto-collapses sidebar at 764px (64px rail + 700px page), supports resize handle, collapsible Codex panel, and selectable control text', async ({ page }) => {
+  await setupMockDaemon(page)
+  await page.route('**/api/providers/openai-codex/usage', route => route.fulfill({
+    json: {
+      connected: true,
+      app_server_installed: true,
+      usage: {
+        plan_type: 'pro',
+        ordinary_usage_allowed: true,
+        primary: { used_percent: 10, remaining_percent: 90, window_duration_mins: 300, resets_at: null },
+        secondary: null,
+        has_credits: false,
+        unlimited_credits: false,
+        credits_balance: null,
+        reset_credits: { available_count: 1, credits: [] },
+        token_usage: null,
+      },
+      reset_policy: { allow_agent_auto_apply_reset: false, auto_apply_remaining_threshold_percent: 5 },
+      auto_apply_eligible: false,
+      warning: null,
+    },
+  }))
+
+  // At 764px viewport width -> sidebar auto-collapses to 64px icon rail leaving 700px for main content
+  await page.setViewportSize({ width: 764, height: 640 })
+  await page.goto('/#/configuration')
+  const sidebar = page.getByTestId('app-sidebar')
+  await expect(sidebar).toHaveAttribute('data-collapsed', 'true')
+  const collapsedBox = await sidebar.boundingBox()
+  expect(collapsedBox?.width).toBeCloseTo(64, 0)
+  const mainBox = await page.locator('#main-content').boundingBox()
+  expect(mainBox?.width).toBeCloseTo(700, 0)
+
+  // Control-surface text is selectable (user-select !== 'none')
+  const labelUserSelect = await page.locator('[data-field-key="default_provider"] label').evaluate(
+    el => window.getComputedStyle(el).userSelect,
+  )
+  expect(labelUserSelect).not.toBe('none')
+
+  // Widen to 1200px -> sidebar restores expanded state and drag-resizes smoothly
+  await page.setViewportSize({ width: 1200, height: 800 })
+  await expect(sidebar).toHaveAttribute('data-collapsed', 'false')
+  await expect.poll(async () => (await sidebar.boundingBox())?.width ?? 0).toBeGreaterThanOrEqual(215)
+  const handle = page.getByTestId('sidebar-resize-handle')
+  const handleBox = (await handle.boundingBox())!
+  await page.mouse.move(handleBox.x + handleBox.width / 2, handleBox.y + 100)
+  await page.mouse.down()
+  await page.mouse.move(280, handleBox.y + 100, { steps: 5 })
+  await page.mouse.up()
+  await expect.poll(async () => (await sidebar.boundingBox())?.width ?? 0).toBeGreaterThanOrEqual(275)
+
+  // Brand icon has enlarged robin's eggshell tile
+  const brandBox = await page.getByTestId('owly-brand-icon').boundingBox()
+  expect(brandBox?.width).toBeCloseTo(37, 1)
+
+  // Codex Usage panel collapses cleanly on Settings -> Providers
+  await page.goto('/#/settings/providers')
+  await expect(page.getByTestId('codex-usage-body')).toBeVisible()
+  await page.getByTestId('codex-usage-toggle').click()
+  await expect(page.getByTestId('codex-usage-body')).toHaveCount(0)
+  await expect(page.getByTestId('codex-plan-badge')).toBeVisible()
+})

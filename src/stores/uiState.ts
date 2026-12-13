@@ -6,9 +6,14 @@ const store = new WebStore('ui-state.json')
 
 const UI_STATE_KEY = '__ui_state__'
 
+export const LEFT_SIDEBAR_DEFAULT_WIDTH = 220
+export const LEFT_SIDEBAR_MIN_WIDTH = 180
+export const LEFT_SIDEBAR_MAX_WIDTH = 360
+
 export interface UIState {
   // Sidebar
   sidebarWidth: number
+  leftSidebarWidth: number
   sidebarTab: 'design' | 'advanced'
   leftSidebarCollapsed: boolean
   // Expanded sections
@@ -20,6 +25,7 @@ export interface UIState {
 function createDefaultUIState(): UIState {
   return {
     sidebarWidth: 280,
+    leftSidebarWidth: LEFT_SIDEBAR_DEFAULT_WIDTH,
     sidebarTab: 'design',
     leftSidebarCollapsed: false,
     expandedSections: {
@@ -79,6 +85,11 @@ export const useUIStateStore = defineStore('uiState', () => {
     state.value.sidebarWidth = Math.max(280, Math.min(600, width))
   }
 
+  function setLeftSidebarWidth(width: number) {
+    const rounded = Math.round(width)
+    state.value.leftSidebarWidth = Math.max(LEFT_SIDEBAR_MIN_WIDTH, Math.min(LEFT_SIDEBAR_MAX_WIDTH, rounded))
+  }
+
   // Sidebar tab
   function setSidebarTab(tab: 'design' | 'advanced') {
     state.value.sidebarTab = tab
@@ -113,6 +124,7 @@ export const useUIStateStore = defineStore('uiState', () => {
     loadState,
     saveState,
     setSidebarWidth,
+    setLeftSidebarWidth,
     setSidebarTab,
     setLeftSidebarCollapsed,
     toggleLeftSidebar,

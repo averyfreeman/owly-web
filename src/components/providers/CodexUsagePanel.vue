@@ -2,6 +2,7 @@
 import { Icon } from '@iconify/vue'
 import { computed, onMounted, ref } from 'vue'
 import { useAuthStore } from '@/stores/auth'
+import { useUIStateStore } from '@/stores/uiState'
 
 export interface RateLimitWindowSnapshot {
   used_percent: number
@@ -56,6 +57,8 @@ export interface CodexUsageResponse {
 }
 
 const auth = useAuthStore()
+const uiStore = useUIStateStore()
+const SECTION_KEY = 'codex-usage'
 
 const loading = ref(true)
 const error = ref<string | null>(null)
@@ -73,6 +76,17 @@ const THRESHOLD_PRESETS = [1, 3, 5, 10, 15]
 const usage = computed(() => response.value?.usage ?? null)
 const availableResets = computed(() => usage.value?.reset_credits.available_count ?? 0)
 const creditRows = computed(() => usage.value?.reset_credits.credits ?? [])
+const isExpanded = computed(() => {
+  const saved = uiStore.state.expandedSections[SECTION_KEY]
+  if (typeof saved === 'boolean')
+    return saved
+  // Default to collapsed when Codex isn't connected so other provider users have a clean page.
+  return Boolean(response.value?.connected)
+})
+
+function toggleExpanded() {
+  uiStore.setExpandedSection(SECTION_KEY, !isExpanded.value)
+}
 
 function formatCompactTokens(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value))
@@ -223,44 +237,75 @@ onMounted(() => {
 </script>
 
 <template>
-  <section class="rounded-2xl border border-border bg-card p-5 space-y-5">
+  <section class="rounded-2xl border border-border bg-card p-5" data-testid="codex-usage-panel">
     <div class="flex flex-wrap items-start justify-between gap-3">
-      <div class="space-y-1">
-        <div class="flex flex-wrap items-center gap-2">
-          <h2 class="text-base font-semibold text-foreground">
-            OpenAI / Codex Subscription Usage &amp; Resets
-          </h2>
-          <span
-            v-if="usage?.plan_type"
-            class="rounded-full bg-sky-500/15 px-2.5 py-0.5 text-xs font-semibold uppercase tracking-wide text-sky-600 dark:text-sky-300"
-          >
-            {{ usage.plan_type }}
-          </span>
-          <span
-            v-if="usage"
-            class="rounded-full px-2.5 py-0.5 text-xs font-medium"
-            :class="availableResets > 0
-              ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-              : 'bg-muted text-muted-foreground'"
-          >
-            {{ availableResets }} {{ availableResets === 1 ? 'reset' : 'resets' }} remaining
-          </span>
+      <button
+        type="button"
+        class="group flex min-w-0 flex-1 items-start gap-2.5 rounded-lg text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        :aria-expanded="isExpanded"
+        aria-controls="codex-usage-panel-body"
+        data-testid="codex-usage-toggle"
+        @click="toggleExpanded"
+      >
+        <Icon
+          icon="hugeicons:arrow-down-01"
+          class="mt-1 size-4 shrink-0 text-muted-foreground transition-transform duration-200 group-hover:text-foreground"
+          :class="isExpanded ? 'rotate-0' : '-rotate-90'"
+          aria-hidden="true"
+        />
+        <div class="min-w-0 space-y-1">
+          <div class="flex flex-wrap items-center gap-2">
+            <h2 class="text-base font-semibold text-foreground">
+              OpenAI / Codex Subscription Usage &amp; Resets
+            </h2>
+            <span
+              v-if="usage?.plan_type"
+              class="rounded-full bg-sky-500/15 px-2.5 py-0.5 text-xs font-semibold uppercase tracking-wide text-sky-600 dark:text-sky-300"
+              data-testid="codex-plan-badge"
+            >
+              {{ usage.plan_type }}
+            </span>
+            <span
+              v-if="usage"
+              class="rounded-full px-2.5 py-0.5 text-xs font-medium"
+              :class="availableResets > 0
+                ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                : 'bg-muted text-muted-foreground'"
+              data-testid="codex-resets-badge"
+            >
+              {{ availableResets }} {{ availableResets === 1 ? 'reset' : 'resets' }} remaining
+            </span>
+            <span
+              v-else-if="!loading && response && !response.connected"
+              class="rounded-full bg-muted px-2.5 py-0.5 text-xs font-medium text-muted-foreground"
+            >
+              Not connected
+            </span>
+          </div>
+          <p class="text-xs text-muted-foreground">
+            Live subscription rate-limit windows, earned reset credits with expiry timeframes, and agent auto-apply threshold controls.
+          </p>
         </div>
-        <p class="text-xs text-muted-foreground">
-          Live subscription rate-limit windows, earned reset credits with expiry timeframes, and agent auto-apply threshold controls.
-        </p>
-      </div>
+      </button>
 
       <button
         type="button"
-        class="inline-flex items-center gap-1.5 rounded-lg border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground hover:bg-muted disabled:opacity-50"
+        class="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground hover:bg-muted disabled:opacity-50"
         :disabled="loading"
-        @click="fetchUsage"
+        data-testid="codex-usage-refresh"
+        @click.stop="fetchUsage"
       >
         <Icon :icon="loading ? 'hugeicons:loading-03' : 'hugeicons:refresh'" class="size-3.5" :class="loading ? 'animate-spin' : ''" />
         <span>{{ loading ? 'Refreshing…' : 'Refresh' }}</span>
       </button>
     </div>
+
+    <div
+      v-if="isExpanded"
+      id="codex-usage-panel-body"
+      class="mt-5 space-y-5"
+      data-testid="codex-usage-body"
+    >
 
     <p v-if="notice" role="status" class="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-700 dark:text-emerald-300">
       {{ notice }}
@@ -494,6 +539,7 @@ onMounted(() => {
           {{ savingPolicy ? 'Saving…' : 'Save reset policy' }}
         </button>
       </div>
+    </div>
     </div>
   </section>
 </template>

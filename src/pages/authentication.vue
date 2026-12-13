@@ -186,7 +186,7 @@ const handleLogout = async () => {
 </script>
 
 <template>
-  <div class="h-full w-full bg-background select-none">
+  <div class="h-full w-full bg-background">
     <div class="grid h-full w-full grid-cols-1 overflow-y-auto md:grid-cols-2">
       <section class="min-w-0 flex items-center justify-center px-6 py-8 lg:px-12">
         <div class="w-full max-w-[400px] flex flex-col items-center">

@@ -14,13 +14,15 @@ import { useUIStateStore } from '@/stores/uiState'
 const router = useRouter()
 const auth = useAuthStore()
 const uiStore = useUIStateStore()
-const isMobile = useMediaQuery('(max-width: 767px)')
+const isMobile = useMediaQuery('(max-width: 639px)')
+const isCompactDesktop = useMediaQuery('(min-width: 640px) and (max-width: 764px)')
 const mobileSidebarOpen = ref(false)
+const preCompactCollapsed = ref<boolean | null>(null)
 const topbarRef = ref<InstanceType<typeof AppTopbar> | null>(null)
 const sidebarRef = ref<InstanceType<typeof AppSidebar> | null>(null)
 
 async function toggleSidebar() {
-  if (window.matchMedia('(max-width: 767px)').matches) {
+  if (window.matchMedia('(max-width: 639px)').matches) {
     mobileSidebarOpen.value = !mobileSidebarOpen.value
     if (mobileSidebarOpen.value)
       await sidebarRef.value?.focusMobileCloseButton()
@@ -38,6 +40,20 @@ function closeMobileSidebar(restoreFocus = true) {
 }
 
 function handleSidebarKeydown(event: KeyboardEvent) {
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'b') {
+    const target = event.target as HTMLElement | null
+    const inEditable = target && (
+      target.tagName === 'INPUT'
+      || target.tagName === 'TEXTAREA'
+      || target.tagName === 'SELECT'
+      || target.isContentEditable
+    )
+    if (!inEditable) {
+      event.preventDefault()
+      void toggleSidebar()
+      return
+    }
+  }
   if (event.key === 'Escape') {
     closeMobileSidebar()
     return
@@ -68,6 +84,17 @@ watch(isMobile, (mobile) => {
   if (!mobile)
     closeMobileSidebar(false)
 })
+watch(isCompactDesktop, (compact) => {
+  if (compact) {
+    if (preCompactCollapsed.value === null)
+      preCompactCollapsed.value = uiStore.state.leftSidebarCollapsed
+    uiStore.setLeftSidebarCollapsed(true)
+  }
+  else if (!isMobile.value && preCompactCollapsed.value !== null) {
+    uiStore.setLeftSidebarCollapsed(preCompactCollapsed.value)
+    preCompactCollapsed.value = null
+  }
+}, { immediate: true })
 watch(mobileSidebarOpen, (open) => {
   document.body.style.overflow = open ? 'hidden' : ''
 })
@@ -143,7 +170,7 @@ onMounted(() => window.addEventListener('keydown', handleSidebarKeydown))
           <button
             v-if="mobileSidebarOpen"
             type="button"
-            class="fixed inset-0 z-40 cursor-default bg-black/45 md:hidden"
+            class="fixed inset-0 z-40 cursor-default bg-black/45 sm:hidden"
             aria-label="Dismiss navigation backdrop"
             @click="closeMobileSidebar()"
           />
