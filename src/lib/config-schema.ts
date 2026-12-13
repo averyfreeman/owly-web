@@ -2,6 +2,8 @@
 // Follows `owly-web/docs/UX-PRINCIPLES.md` for ergonomic controls, hover+focus tooltips,
 // concrete examples, 3-tier risk stratification, and pre-save restart signaling.
 
+export const MASKED_SECRET_SENTINEL = '***MASKED***'
+
 export type ConfigValueType = 'string' | 'number' | 'boolean' | 'array' | 'object'
 
 export type ConfigControlKind =
