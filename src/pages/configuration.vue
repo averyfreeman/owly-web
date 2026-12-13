@@ -22,6 +22,7 @@ import {
 import {
   coerceFieldValue,
   computeConfigDiff,
+  deepCloneToml,
   defaultValueForField,
   deleteConfigValue,
   formatDiffValue,
@@ -188,10 +189,27 @@ const groupedNavSections = computed(() => {
   return groups
 })
 
-watch(groupedNavSections, (groups) => {
-  const visibleIds = new Set(groups.flatMap(g => g.items.map(i => i.id)))
-  if (visibleIds.size > 0 && !visibleIds.has(activeSection.value)) {
-    activeSection.value = groups[0]?.items[0]?.id ?? '_root'
+watch([groupedNavSections, normalizedQuery], ([groups, query]) => {
+  const allVisible = groups.flatMap(g => g.items)
+  const visibleIds = new Set(allVisible.map(i => i.id))
+  if (allVisible.length === 0)
+    return
+
+  if (query) {
+    const exactOrPrefix = allVisible.find(
+      item => item.id.toLowerCase() === query
+        || item.label.toLowerCase() === query
+        || item.id.toLowerCase().startsWith(query)
+        || item.label.toLowerCase().startsWith(query),
+    )
+    if (exactOrPrefix) {
+      activeSection.value = exactOrPrefix.id
+      return
+    }
+  }
+
+  if (!visibleIds.has(activeSection.value)) {
+    activeSection.value = allVisible[0]?.id ?? '_root'
   }
 })
 
@@ -409,7 +427,7 @@ async function fetchConfig(silent = false) {
       if (!hasChanges.value && response.content !== originalToml.value) {
         originalToml.value = response.content
         originalDoc.value = parsed.doc
-        draftDoc.value = structuredClone(parsed.doc)
+        draftDoc.value = deepCloneToml(parsed.doc)
         if (editorMode.value === 'raw')
           rawTomlDraft.value = response.content
         externalChangeDetected.value = true
@@ -424,7 +442,7 @@ async function fetchConfig(silent = false) {
     else {
       originalToml.value = response.content
       originalDoc.value = parsed.doc
-      draftDoc.value = structuredClone(parsed.doc)
+      draftDoc.value = deepCloneToml(parsed.doc)
       rawTomlDraft.value = response.content
       rawTomlError.value = null
     }
@@ -460,7 +478,7 @@ function reloadFromDaemon() {
 }
 
 function discardChanges() {
-  draftDoc.value = structuredClone(originalDoc.value)
+  draftDoc.value = deepCloneToml(originalDoc.value)
   rawTomlDraft.value = originalToml.value
   rawTomlError.value = null
   externalChangeDetected.value = false
@@ -504,7 +522,7 @@ async function commitSave() {
 
     originalToml.value = tomlPayload
     originalDoc.value = validation.doc
-    draftDoc.value = structuredClone(validation.doc)
+    draftDoc.value = deepCloneToml(validation.doc)
     rawTomlDraft.value = tomlPayload
     rawTomlError.value = null
     externalChangeDetected.value = false

@@ -102,7 +102,7 @@ test('opens Providers from the old /settings/models bookmark and navigates Setti
   await expect(page.getByText('Discord')).toHaveCount(0)
 })
 
-test('opens one configuration section and searches across section names', async ({ page }) => {
+test('opens one configuration section, searches across sections, and guards unsaved edits', async ({ page }) => {
   await page.addInitScript(() => {
     localStorage.setItem('owly:auth.json', JSON.stringify({ token: 'test-token' }))
   })
@@ -115,18 +115,17 @@ test('opens one configuration section and searches across section names', async 
   })
 
   await page.goto('/#/configuration')
-  await expect(page.getByLabel('Configuration section')).toHaveValue('General')
-  await expect(page.getByRole('heading', { name: 'memory', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('heading', { name: 'General & Provider', exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Memory & Embeddings', exact: true })).toHaveCount(0)
   await page.getByLabel('Search configuration').fill('memory')
-  await expect(page.getByLabel('Configuration section')).toHaveValue('memory')
-  await expect(page.getByRole('heading', { name: 'memory', exact: true })).toBeVisible()
-  await expect(page.getByRole('heading', { name: 'gateway', exact: true })).toHaveCount(0)
-  await page.getByLabel('Memory backend').selectOption('markdown')
+  await expect(page.getByRole('heading', { name: 'Memory & Embeddings', exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Gateway Server', exact: true })).toHaveCount(0)
+  await page.getByLabel('Memory storage backend', { exact: true }).selectOption('markdown')
   await page.getByRole('link', { name: 'Providers', exact: true }).click()
   const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
   await discard.getByRole('button', { name: 'Keep editing' }).click()
   await expect(page).toHaveURL(/#\/configuration$/)
-  await expect(page.getByLabel('Memory backend')).toHaveValue('markdown')
+  await expect(page.getByLabel('Memory storage backend', { exact: true })).toHaveValue('markdown')
   await page.getByRole('link', { name: 'Providers', exact: true }).click()
   await discard.getByRole('button', { name: 'Discard changes' }).click()
   await expect(page).toHaveURL(/#\/settings\/providers$/)

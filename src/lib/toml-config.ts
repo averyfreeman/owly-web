@@ -38,8 +38,23 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
     && !(value instanceof Date)
 }
 
+export function deepCloneToml<T>(value: T): T {
+  if (Array.isArray(value))
+    return value.map(item => deepCloneToml(item)) as T
+  if (value instanceof Date)
+    return new Date(value.getTime()) as T
+  if (isPlainRecord(value)) {
+    const out: Record<string, unknown> = {}
+    for (const [key, entry] of Object.entries(value)) {
+      out[key] = deepCloneToml(entry)
+    }
+    return out as T
+  }
+  return value
+}
+
 function cloneDoc<T>(value: T): T {
-  return structuredClone(value)
+  return deepCloneToml(value)
 }
 
 function normalizeSectionName(section: string): string {
